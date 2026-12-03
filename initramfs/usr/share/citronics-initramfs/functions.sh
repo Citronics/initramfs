@@ -416,3 +416,255 @@ mount_boot_partition() {
         echo_kmsg "Device $boot_partition_device not available after 10 seconds, cannot mount boot partition."
     fi
 }
+
+# --- Root by reference: rootfs=UUID=... | PARTUUID=... | LABEL=... ---------
+#
+# The same image boots from a USB disk, the microSD card or the eMMC, where
+# the userdata partition holds the whole disk image (partition table
+# included) and only kpartx exposes its partitions. The root is looked for
+# in the order U-Boot boots in (USB, microSD, eMMC), so when one image is
+# written to two of them, the copy that was booted is the one that runs.
+# SYSFS and DEVDIR only change for tests.
+SYSFS="${SYSFS:-/sys}"
+DEVDIR="${DEVDIR:-/dev}"
+
+# is_reference <value>: a UUID=, PARTUUID= or LABEL= reference
+is_reference() {
+	case "$1" in
+	UUID=?*|PARTUUID=?*|LABEL=?*) return 0 ;;
+	esac
+	return 1
+}
+
+# media_class <block device name>: usb, sd, emmc or other
+media_class() {
+	local path disk
+	path=$(readlink -f "$SYSFS/class/block/$1")
+	case "$path" in
+	*/usb[0-9]*/*) echo usb; return ;;
+	esac
+	case "$1" in
+	mmcblk*)
+		disk=$(parent_disk "$1")
+		if [ "$(cat "$SYSFS/class/block/$disk/device/type" 2>/dev/null)" = SD ]; then
+			echo sd
+		else
+			echo emmc
+		fi
+		;;
+	*) echo other ;;
+	esac
+}
+
+# parent_disk <block device name>: the disk of a partition, else the name
+parent_disk() {
+	if [ -e "$SYSFS/class/block/$1/partition" ]; then
+		basename "$(dirname "$(readlink -f "$SYSFS/class/block/$1")")"
+	else
+		echo "$1"
+	fi
+}
+
+# media_devices <class>: the partitions of the disks of one class, and those
+# disks themselves when they have no partitions (a filesystem on a bare
+# disk). eMMC boot and RPMB areas are left out.
+media_devices() {
+	local class="$1" b name
+	for b in "$SYSFS"/class/block/*; do
+		name=${b##*/}
+		case "$name" in
+		loop*|ram*|dm-*|zram*|mmcblk*boot*|mmcblk*rpmb) continue ;;
+		esac
+		[ "$(media_class "$name")" = "$class" ] || continue
+		if [ -e "$b/partition" ]; then
+			echo "$name"
+		elif ! ls -d "$b/$name"* >/dev/null 2>&1; then
+			echo "$name"
+		fi
+	done
+}
+
+# userdata_partition: the eMMC partition named userdata
+userdata_partition() {
+	grep -l '^PARTNAME=userdata$' "$SYSFS"/class/block/*/uevent 2>/dev/null |
+		head -n 1 | xargs -r dirname | xargs -r basename
+}
+
+# map_userdata_image: expose the partitions of the image in userdata
+# (/dev/mapper/<userdata>pN); nothing when userdata holds no partition table
+map_userdata_image() {
+	local ud
+	ud=$(userdata_partition)
+	[ -n "$ud" ] || return 0
+	ls "$DEVDIR/mapper/${ud}p"* >/dev/null 2>&1 && return 0
+	kpartx -asf "$DEVDIR/$ud" >/dev/null 2>&1
+}
+
+# mapped_devices: the partitions of the image in userdata
+mapped_devices() {
+	local ud dev
+	ud=$(userdata_partition)
+	[ -n "$ud" ] || return 0
+	for dev in "$DEVDIR/mapper/${ud}p"*; do
+		[ -e "$dev" ] && echo "mapper/${dev##*/}"
+	done
+}
+
+# has_reference <device path> <reference>
+has_reference() {
+	local key="${2%%=*}" want="${2#*=}" got
+	got=$(blkid -o value -s "$key" "$1" 2>/dev/null)
+	[ -n "$got" ] || return 1
+	if [ "$key" = LABEL ]; then
+		[ "$got" = "$want" ]
+	else
+		[ "$(echo "$got" | tr 'A-F' 'a-f')" = "$(echo "$want" | tr 'A-F' 'a-f')" ]
+	fi
+}
+
+# siblings <device name>: the other partitions of the same disk or image
+siblings() {
+	local name="$1" base n dev
+	case "$name" in
+	mapper/*)
+		base=${name#mapper/}
+		n=${base##*p}
+		base=${base%p"$n"}
+		for dev in "$DEVDIR/mapper/${base}p"*; do
+			[ -e "$dev" ] && echo "mapper/${dev##*/}"
+		done
+		;;
+	*)
+		base=$(parent_disk "$name")
+		for dev in "$SYSFS/class/block/$base/$base"*; do
+			[ -e "$dev/partition" ] && echo "${dev##*/}"
+		done
+		;;
+	esac
+}
+
+# find_reference <reference> [<device name>]: print the name (relative to
+# DEVDIR) of the first device holding <reference>, the partitions of the
+# second argument's disk first, then USB, microSD, eMMC and the image in
+# userdata
+find_reference() {
+	local ref="$1" near="${2:-}" class dev
+	if [ -n "$near" ]; then
+		for dev in $(siblings "$near"); do
+			has_reference "$DEVDIR/$dev" "$ref" && { echo "$dev"; return 0; }
+		done
+	fi
+	for class in usb sd emmc; do
+		for dev in $(media_devices "$class"); do
+			has_reference "$DEVDIR/$dev" "$ref" && { echo "$dev"; return 0; }
+		done
+	done
+	for dev in $(mapped_devices); do
+		has_reference "$DEVDIR/$dev" "$ref" && { echo "$dev"; return 0; }
+	done
+	return 1
+}
+
+# usb_storage_settled: every USB mass storage interface has its disk
+usb_storage_settled() {
+	local intf
+	for intf in "$SYSFS"/bus/usb/drivers/usb-storage/*:*; do
+		[ -e "$intf" ] || continue
+		ls -d "$intf"/host*/target*/*/block/* >/dev/null 2>&1 || return 1
+	done
+	return 0
+}
+
+# wait_for_reference <reference>: find_reference, waiting up to rootwait=
+# seconds (default 15) for the device to appear. A USB disk still being set
+# up is waited for even once another device matched: with the same image on
+# both, it is the one U-Boot booted.
+wait_for_reference() {
+	local ref="$1" wait i=0 dev
+	wait=$(get_kernel_param rootwait)
+	case "$wait" in
+	''|*[!0-9]*) wait=15 ;;
+	esac
+	while :; do
+		map_userdata_image
+		if usb_storage_settled || [ "$i" -ge "$wait" ]; then
+			dev=$(find_reference "$ref") && { echo "$dev"; return 0; }
+		fi
+		[ "$i" -ge "$wait" ] && return 1
+		sleep 1
+		i=$((i + 1))
+	done
+}
+
+# grow_root_partition <device name>: with resize_rootfs=1, extend the root
+# partition to the end of its disk when it is removable media (USB, microSD)
+# or the image in userdata. The eMMC's own partitions are never changed.
+# Prints the root's device name, which kpartx may have recreated.
+grow_root_partition() {
+	local name="$1" base n disk
+	if [ "$(get_kernel_param resize_rootfs)" != 1 ]; then
+		echo "$name"
+		return 0
+	fi
+	case "$name" in
+	mapper/*)
+		base=${name#mapper/}
+		n=${base##*p}
+		base=${base%p"$n"}
+		disk="$DEVDIR/$base"
+		if has_unallocated_space "$disk"; then
+			echo_kmsg "Growing partition $n of the image in $base"
+			kpartx -d "$disk" >/dev/null 2>&1
+			parted -f -s "$disk" resizepart "$n" 100% >/dev/null 2>&1
+			sleep 1
+			kpartx -asf "$disk" >/dev/null 2>&1
+			sleep 1
+		fi
+		;;
+	*)
+		case "$(media_class "$name")" in
+		usb|sd) ;;
+		*) echo "$name"; return 0 ;;
+		esac
+		[ -e "$SYSFS/class/block/$name/partition" ] || { echo "$name"; return 0; }
+		n=$(cat "$SYSFS/class/block/$name/partition")
+		disk="$DEVDIR/$(parent_disk "$name")"
+		if has_unallocated_space "$disk"; then
+			echo_kmsg "Growing partition $n of $disk"
+			parted -f -s "$disk" resizepart "$n" 100% >/dev/null 2>&1
+			sleep 1
+		fi
+		;;
+	esac
+	echo "$name"
+}
+
+# mount_root_by_reference: find the root and the boot partition named by
+# rootfs= and bootpart= references, grow the root to its disk with
+# resize_rootfs=1, and mount both
+mount_root_by_reference() {
+	local ref root boot
+	ref=$(get_kernel_param rootfs)
+	modprobe -a -q usb-storage uas 2>/dev/null
+	echo_kmsg "Looking for the root filesystem $ref"
+	if ! root=$(wait_for_reference "$ref"); then
+		echo_kmsg "No device holds $ref"
+		return 1
+	fi
+	echo_kmsg "Root filesystem: $DEVDIR/$root ($(media_class "$(parent_disk "${root#mapper/}")" 2>/dev/null))"
+	root=$(grow_root_partition "$root")
+	mount "$DEVDIR/$root" /sysroot || return 1
+	# An ext4 root grows online once the partition did.
+	[ "$(get_kernel_param resize_rootfs)" = 1 ] && resize2fs "$DEVDIR/$root" >/dev/null 2>&1
+
+	ref=$(get_kernel_param bootpart)
+	if is_reference "$ref"; then
+		if boot=$(find_reference "$ref" "$root"); then
+			mount "$DEVDIR/$boot" /sysroot/boot
+		else
+			echo_kmsg "No device holds $ref, /boot not mounted"
+		fi
+	elif [ -n "$ref" ]; then
+		mount_boot_partition
+	fi
+}

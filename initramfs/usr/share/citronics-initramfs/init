@@ -38,7 +38,15 @@ if [ "$debug_console" = "1" ]; then
 fi
 
 rootfs=$(get_kernel_param "rootfs")
-if [ -n "$rootfs" ]; then
+if is_reference "$rootfs"; then
+    # rootfs=UUID=... and the like: wherever the image is, USB, microSD or eMMC
+    if mount_root_by_reference && grep -q " /sysroot " /proc/mounts; then
+        echo_kmsg "Switching to /sysroot"
+        exec switch_root /sysroot /sbin/init
+    fi
+    echo_kmsg "Rootfs not mounted, launching debug_console..."
+elif [ -n "$rootfs" ]; then
+    # rootfs=/dev/mmcblkXpYpZ: a partition of the image in an eMMC partition
     echo_kmsg "Attempting to map and if needed, resize rootfs partition..."
     map_and_resize_root_partition
 
