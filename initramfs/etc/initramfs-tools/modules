@@ -1,6 +1,7 @@
 xor-neon
 xor
 usb-storage
+uas
 btrfs
 f2fs
 fat

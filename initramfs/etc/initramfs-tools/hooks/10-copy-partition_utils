@@ -15,9 +15,11 @@ esac
 
 . /usr/share/initramfs-tools/hook-functions
 
-echo "[Hook] Add kpartx and its dependencies"
+echo "[Hook] Add kpartx, blkid and their dependencies"
 copy_exec /sbin/kpartx /sbin
 copy_exec /sbin/dmsetup /sbin
 copy_exec /sbin/sfdisk /sbin
 copy_exec /sbin/parted /sbin
 copy_exec /sbin/resize2fs /sbin
+# finds the root by UUID, PARTUUID or LABEL
+copy_exec /sbin/blkid /sbin

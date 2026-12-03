@@ -22,6 +22,8 @@ git tag v1.0.9
 
 This produces `citronics-initramfs-<version>.deb`.
 
+The init's root search is tested without a device: `sh tests/test-find-root.sh`.
+
 ## Releasing
 
 To build and publish a release to GitHub in one step:
@@ -40,10 +42,11 @@ This initramfs uses several command line params to shape its behaviour.
 
 | Param | Usage |
 | --- | --- |
-| `rootfs=` | Tells the initramfs which subpartition is used for the rootfs. Since it relies on kpartx to map subpartitions, it should be similar to `/dev/mmcblkXpYpZ` where X is the device, Y the partition where the subpartitions are present, and Z the subpartition itself. |
-| `bootpart=` | Similar to `rootfs=` except it's for the boot partition. It will be mounted under `/sysroot/boot` in the initramfs. Its value should also be of the type `/dev/mmcblkXpYpZ`. |
+| `rootfs=` | The root filesystem. `UUID=…`, `PARTUUID=…` or `LABEL=…` finds it wherever the image was written: a USB disk, the microSD card, or the eMMC, where the `userdata` partition holds the whole disk image and kpartx maps its partitions. They are searched in the order U-Boot boots in (USB, microSD, eMMC), so with the same image on two of them, the copy that was booted runs. A device path, `/dev/mmcblkXpYpZ` (subpartition Z of the image in eMMC partition Y), names the image in an eMMC partition only. |
+| `bootpart=` | The boot partition, mounted on `/boot`, in the same forms as `rootfs=`. A `UUID=`-style reference is looked for on the root's disk first. |
 | `debug_console=1` | Skip mounting partitions and go straight to a shell. Also starts a small DHCP server for USB device mode connectivity and a telnet server. |
-| `resize_rootfs=1` | Resize the rootfs to the max available space. Useful for full distros such as Ubuntu/Debian. |
+| `resize_rootfs=1` | Grow the root partition and filesystem to the end of their disk: a USB disk, a microSD card, or the `userdata` partition holding the image. A root on one of the eMMC's own partitions is never resized. |
+| `rootwait=` | Seconds to wait for the root device (default 15) with a `UUID=`-style `rootfs=`. A USB disk still being set up is waited for even when another device already holds the root. |
 
 You can set these in your `extlinux.conf` when creating your buildroot image or when building your Debian/Ubuntu image. They can also be changed after booting by modifying `/boot/extlinux/extlinux.conf`.
 
