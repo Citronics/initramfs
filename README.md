@@ -22,7 +22,7 @@ git tag v1.0.9
 
 This produces `citronics-initramfs-<version>.deb`.
 
-The init's root search is tested without a device: `sh tests/test-find-root.sh`.
+The init is tested without a device: `sh tests/test-find-root.sh` (root search) and `sh tests/test-machine-id.sh` (machine ID).
 
 ## Releasing
 
@@ -49,6 +49,17 @@ This initramfs uses several command line params to shape its behaviour.
 | `rootwait=` | Seconds to wait for the root device (default 15) with a `UUID=`-style `rootfs=`. A USB disk still being set up is waited for even when another device already holds the root. |
 
 You can set these in your `extlinux.conf` when creating your buildroot image or when building your Debian/Ubuntu image. They can also be changed after booting by modifying `/boot/extlinux/extlinux.conf`.
+
+## Machine ID
+
+Before handing over to the system, the init writes the board's machine ID to
+`/etc/machine-id` (and `/var/lib/dbus/machine-id` when that is a file of its
+own). It is derived from the SoC serial number when the kernel's SoC info has
+one, else from the serial number the bootloader puts in the device tree: on
+the Fairphone 2, whose SoC info has none, the one Android and fastboot report.
+A board keeps its machine ID across reinstalls, and boards flashed from the
+same image each get their own, so they no longer share a DHCP client ID. A
+board without a serial number keeps the machine ID of its root filesystem.
 
 ## Links
 
