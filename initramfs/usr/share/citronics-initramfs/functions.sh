@@ -668,3 +668,51 @@ mount_root_by_reference() {
 		mount_boot_partition
 	fi
 }
+
+# --- Machine ID of the board -----------------------------------------------
+#
+# Every board gets its own machine ID, derived from its serial number: the
+# same across reinstalls, and different between boards flashed from one
+# image (which would otherwise share it, and with it a DHCP client ID).
+SYSROOT="${SYSROOT:-/sysroot}"
+
+# board_serial: the SoC serial number when the kernel has it (socinfo), else
+# the serial number the bootloader put in the device tree (on the Fairphone
+# 2, whose SoC info has none, the one Android and fastboot report)
+board_serial() {
+	local s
+	s=$(cat "$SYSFS/devices/soc0/serial_number" 2>/dev/null)
+	case "$s" in
+	''|0) s=$({ tr -d '\000' < "$SYSFS/firmware/devicetree/base/serial-number"; } 2>/dev/null) ;;
+	esac
+	case "$s" in
+	''|0) return 1 ;;
+	esac
+	echo "$s"
+}
+
+# machine_id_for <serial>: a machine ID for that serial number, in the
+# version 4 UUID format systemd generates
+machine_id_for() {
+	local h v
+	h=$(printf 'citronics-machine-id:%s' "$1" | sha256sum | cut -c1-32)
+	v=$(printf '%x' $(( (0x$(echo "$h" | cut -c17) & 3) | 8 )))
+	echo "$(echo "$h" | cut -c1-12)4$(echo "$h" | cut -c14-16)$v$(echo "$h" | cut -c18-32)"
+}
+
+# set_machine_id: write the board's machine ID to the mounted root (and to
+# D-Bus' copy, when that is a file of its own rather than a link to it)
+set_machine_id() {
+	local serial id
+	serial=$(board_serial) || return 0
+	id=$(machine_id_for "$serial")
+	[ -d "$SYSROOT/etc" ] || return 0
+	if [ "$(cat "$SYSROOT/etc/machine-id" 2>/dev/null)" != "$id" ]; then
+		echo "$id" > "$SYSROOT/etc/machine-id"
+		echo_kmsg "Machine ID $id, from the serial number $serial"
+	fi
+	if [ -f "$SYSROOT/var/lib/dbus/machine-id" ] && [ ! -L "$SYSROOT/var/lib/dbus/machine-id" ] &&
+	   [ "$(cat "$SYSROOT/var/lib/dbus/machine-id")" != "$id" ]; then
+		echo "$id" > "$SYSROOT/var/lib/dbus/machine-id"
+	fi
+}

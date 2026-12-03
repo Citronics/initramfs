@@ -41,6 +41,7 @@ rootfs=$(get_kernel_param "rootfs")
 if is_reference "$rootfs"; then
     # rootfs=UUID=... and the like: wherever the image is, USB, microSD or eMMC
     if mount_root_by_reference && grep -q " /sysroot " /proc/mounts; then
+        set_machine_id
         echo_kmsg "Switching to /sysroot"
         exec switch_root /sysroot /sbin/init
     fi
@@ -64,6 +65,7 @@ elif [ -n "$rootfs" ]; then
         # echo_kmsg "Restore consoles to original state..."
         # restore_consoles
 
+        set_machine_id
         echo_kmsg "Switching to /sysroot"
         exec switch_root /sysroot /sbin/init
     else
