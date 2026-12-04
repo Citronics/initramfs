@@ -20,7 +20,7 @@ check() {					# check <what> <expected> <got>
 	fi
 }
 
-export CITRONICS_BOOT="$T/boot" CITRONICS_CMDLINE="$T/cmdline" \
+export CITRONICS_NO_UBOOT_ENV=1 CITRONICS_BOOT="$T/boot" CITRONICS_CMDLINE="$T/cmdline" \
 	CITRONICS_VARDIR="$T/var" CITRONICS_APT_CONF="$T/apt.conf" \
 	CITRONICS_KERNEL_LIB="$T/lib"
 B=$T/boot
@@ -114,6 +114,28 @@ check "default label" "/4.0_4/zImage" "$(default_kernel)"
 check "previous stays the booted set" "/3.0_2/zImage" "$(prev_kernel)"
 check "kernel shared with the set it replaces" "4.0" "$(tail -c +41 "$B/4.0_4/zImage")"
 check "boots" yes "$(boots)"
+
+echo "kernel arguments of managed labels"
+check "panic and watchdog deadline (default, other, previous)" "3 3" "$(grep -c ' panic=10 ' "$B/extlinux/extlinux.conf") $(grep -c 'watchdog.open_timeout=420 ' "$B/extlinux/extlinux.conf")"
+check "softdog armed by U-Boot on trial boots" 3 "$(grep -c ' softdog.soft_margin=420 softdog.soft_active_on_boot=${upgrade_available} ' "$B/extlinux/extlinux.conf")"
+check "only once" 0 "$(grep -c 'panic=10.*panic=10' "$B/extlinux/extlinux.conf")"
+
+echo "booted on the previous set, the default one never booted: back to the previous set"
+cp -a "$B" "$T/boot.fb"; cp -a "$T/var" "$T/var.fb"
+echo "citronics.bootset=3.0_2" > "$T/cmdline"
+bs mark-good
+check "default label" "/3.0_2/zImage" "$(default_kernel)"
+check "no previous label" "" "$(prev_kernel)"
+check "failed set recorded" "4.0_4" "$(cut -d' ' -f1 "$T/var/failed-boot-sets")"
+check "failed set removed" no "$([ -d "$B/4.0_4" ] && echo yes || echo no)"
+check "boots" yes "$(boots)"
+rm -rf "$B" "$T/var"; mv "$T/boot.fb" "$B"; mv "$T/var.fb" "$T/var"
+echo "citronics.bootset=4.0_4" > "$T/cmdline"
+bs mark-good
+echo "citronics.bootset=3.0_2" > "$T/cmdline"
+bs mark-good
+check "previous chosen by hand, the default has booted: stays" "/4.0_4/zImage" "$(default_kernel)"
+echo "citronics.bootset=4.0_4" > "$T/cmdline"
 
 echo "rejected updates leave /boot as it was"
 cp "$B/extlinux/extlinux.conf" "$T/conf.before"

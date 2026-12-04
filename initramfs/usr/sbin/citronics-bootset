@@ -16,6 +16,18 @@
 # the default label, names the last set known to have booted; U-Boot boots it
 # when the default one fails (pxe_label_override=previous).
 #
+# Under the Citronics U-Boot, an update is a trial: it sets upgrade_available
+# in U-Boot's environment, U-Boot counts the boots and boots "previous" after
+# two attempts that did not reach mark-good. Each attempt ends in a reset
+# when it fails: a panic reboots (panic=10); a kernel that hangs with a CPU
+# running is reset by the SoC watchdog U-Boot starts; one that hangs idle,
+# where that watchdog barely counts, by softdog, which U-Boot arms through
+# softdog.soft_active_on_boot=${upgrade_available}. The kernel feeds the SoC
+# watchdog for watchdog.open_timeout seconds, then systemd
+# (RuntimeWatchdogSec) holds it; softdog resets soft_margin seconds after
+# boot, unless mark-good stops it first.
+# Booted back on the previous set, mark-good makes it the default.
+#
 # Usage:
 #   citronics-bootset install <kver> [initramfs]  make <kver> the boot kernel
 #   citronics-bootset refresh <kver> <initramfs>  new initramfs for the boot kernel
@@ -33,6 +45,11 @@ STATE=$VARDIR/boot-kernel
 APT_CONF=${CITRONICS_APT_CONF:-/etc/apt/apt.conf.d/01citronics-boot-kernels}
 KLIB=${CITRONICS_KERNEL_LIB:-/usr/lib}
 MARKER="# citronics-bootset: the last boot set known to boot"
+# Added to the command line of managed labels: see the header. U-Boot
+# expands ${upgrade_available}; a bootloader that does not leaves a value the
+# kernel rejects, and softdog stays off.
+KARGS='panic=10 watchdog.open_timeout=420 softdog.soft_margin=420 softdog.soft_active_on_boot=${upgrade_available}'
+RUNDIR=${CITRONICS_RUNDIR:-/run/citronics-bootset}
 FLAT=@flat
 
 deviceinfo_arch=""
@@ -184,6 +201,7 @@ new_set_name() {
 rewrite() {
 	awk -v newset="$3" -v prevset="$4" -v swap="$5" -v kimg="$KIMG" \
 		-v deflabel="$(default_label "$1")" -v marker="$MARKER" -v flat="$FLAT" \
+		-v kargs="$KARGS" \
 		-v phone="qcom-msm8974pro-fairphone-fp2.dtb" \
 		-v rig="qcom-msm8974pro-fairphone-fp2-rig.dtb" '
 	function path(set, file) { return set == flat ? "/" file : "/" set "/" file }
@@ -192,7 +210,7 @@ rewrite() {
 		return p == "/" kimg || p ~ ("^/[A-Za-z0-9.+~-]+_[0-9]+/" kimg "$")
 	}
 	function out(s) { print s; last = s }
-	function fix(line, set, doswap,    f, n, ws, b, i, args) {
+	function fix(line, set, doswap,    f, n, ws, b, i, args, k, ka, kv) {
 		n = split(line, f)
 		match(line, /^[ \t]*/)
 		ws = substr(line, 1, RLENGTH)
@@ -211,6 +229,12 @@ rewrite() {
 			for (i = 2; i <= n; i++)
 				if (f[i] !~ /^citronics\.bootset=/)
 					args = args " " f[i]
+			k = split(kargs, ka, " ")
+			for (i = 1; i <= k; i++) {
+				split(ka[i], kv, "=")
+				if ((" " args " ") !~ (" " kv[1] "="))
+					args = args " " ka[i]
+			}
 			if (set != flat)
 				args = args " citronics.bootset=" set
 			return ws "append" args
@@ -235,8 +259,8 @@ rewrite() {
 				if (f[1] == "append") hasappend = 1
 				out(m ? fix(buf[i], newset, 1) : buf[i])
 			}
-			if (m && !hasappend && newset != flat)
-				out("\tappend citronics.bootset=" newset)
+			if (m && !hasappend)
+				out(fix("\tappend", newset, 1))
 		}
 		n = 0
 	}
@@ -256,8 +280,8 @@ rewrite() {
 				if (f[1] == "" || f[1] ~ /^#/) continue
 				print fix(dbuf[i], prevset, 0)
 			}
-			if (!hasappend && prevset != flat)
-				print "\tappend citronics.bootset=" prevset
+			if (!hasappend)
+				print fix("\tappend", prevset, 0)
 		}
 	}
 	' "$1" > "$2"
@@ -308,6 +332,55 @@ write_apt_protection() {
 		done
 		echo "};"
 	} > "$_tmp" && mv -f "$_tmp" "$APT_CONF" || say "could not write $APT_CONF"
+}
+
+# U-Boot's environment, when the running U-Boot is a Citronics one that
+# counts boots: its two copies end the eMMC partition "boot", and it holds
+# citronics_env and bootlimit. Writes nothing anywhere else.
+uboot_env_ok() {
+	[ -z "${CITRONICS_NO_UBOOT_ENV:-}" ] || return 1
+	[ -r /proc/device-tree/chosen/u-boot,version ] || return 1
+	command -v fw_setenv >/dev/null || return 1
+	[ -s "$RUNDIR/fw_env.config" ] && return 0
+	for _p in /sys/class/block/mmcblk*p*; do
+		[ -f "$_p/uevent" ] || continue
+		grep -qx PARTNAME=boot "$_p/uevent" || continue
+		[ "$(cat "$_p/../device/type" 2>/dev/null)" = MMC ] || continue
+		_sz=$(($(cat "$_p/size") * 512))
+		mkdir -p "$RUNDIR"
+		printf '/dev/%s 0x%x 0x20000\n/dev/%s 0x%x 0x20000\n' \
+			"${_p##*/}" $((_sz - 0x20000)) "${_p##*/}" $((_sz - 0x40000)) > "$RUNDIR/fw_env.config.tmp"
+		if [ -n "$(fw_printenv -c "$RUNDIR/fw_env.config.tmp" -n citronics_env 2>/dev/null)" ] &&
+			[ -n "$(fw_printenv -c "$RUNDIR/fw_env.config.tmp" -n bootlimit 2>/dev/null)" ]; then
+			mv -f "$RUNDIR/fw_env.config.tmp" "$RUNDIR/fw_env.config"
+			return 0
+		fi
+		rm -f "$RUNDIR/fw_env.config.tmp"
+	done
+	return 1
+}
+
+uboot_get() { fw_printenv -c "$RUNDIR/fw_env.config" -n "$1" 2>/dev/null || true; }
+
+# uboot_set <name> <value> ...
+uboot_set() {
+	mkdir -p "$RUNDIR"
+	: > "$RUNDIR/fw_env.script"
+	while [ $# -ge 2 ]; do
+		echo "$1=$2" >> "$RUNDIR/fw_env.script"
+		shift 2
+	done
+	fw_setenv -c "$RUNDIR/fw_env.config" -s "$RUNDIR/fw_env.script"
+}
+
+# The next boots try the new default set: U-Boot counts them.
+trial_begin() {
+	uboot_env_ok || return 0
+	if uboot_set upgrade_available 1 bootcount 0; then
+		say "U-Boot falls back to the previous boot set if this one does not boot"
+	else
+		say "WARNING: could not set U-Boot's boot counting: no automatic fallback"
+	fi
 }
 
 # Replaces extlinux.conf by <new conf>: the one step that changes what boots.
@@ -392,6 +465,9 @@ switch_to() {
 		rewrite "$CONF" "$_tmp" "$_new" "" "$_swap" || return 1
 		_prev=""
 	fi
+	# Before the switch: a switch without it would boot the new set with no
+	# fallback; the trial of a set that stays the default is harmless.
+	[ -n "$_prev" ] && trial_begin
 	commit "$_tmp" || return 1
 	[ -n "$_prev" ] || say "WARNING: no previous boot set to fall back to"
 	prune || say "WARNING: could not clean up /boot"
@@ -558,7 +634,19 @@ cmd_make_room() {
 	say "/boot has $_avail KB free, about $_need KB needed"
 }
 
+# Stops the watchdogs a trial boot runs, which nothing else feeds: softdog,
+# and the SoC one when systemd does not hold it. Closing a watchdog after writing V stops it; one
+# that systemd holds cannot be opened, and stays with systemd.
+watchdog_stop() {
+	for _w in /sys/class/watchdog/watchdog*; do
+		[ -c "/dev/${_w##*/}" ] || continue
+		printf V 2>/dev/null > "/dev/${_w##*/}" || true
+	done
+	return 0
+}
+
 cmd_mark_good() {
+	watchdog_stop
 	_run=$(running_set)
 	[ -n "$_run" ] && [ -d "$BOOT/$_run" ] || return 0
 	if [ ! -e "$BOOT/$_run/booted" ]; then
@@ -566,8 +654,19 @@ cmd_mark_good() {
 		flush_boot
 	fi
 	_cur=$(current_set)
-	if [ -n "$_cur" ] && [ "$_cur" != "$_run" ]; then
-		say "WARNING: running boot set $_run, not the default $_cur: $_cur failed to boot"
+	if [ -n "$_cur" ] && [ "$_cur" != "$_run" ] && ! has_booted "$_cur"; then
+		# U-Boot gave up on the default set, or somebody chose "previous"
+		# because it did not boot: the running set becomes the default.
+		say "WARNING: boot set $_cur did not boot, back to $_run"
+		mkdir -p "$VARDIR"
+		echo "$_cur $(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$VARDIR/failed-boot-sets"
+		rewrite "$CONF" "$CONF.new" "$_run" "" "" && commit "$CONF.new" ||
+			die "could not make $_run the default boot set"
+		prune || true
+	fi
+	if uboot_env_ok && [ "$(uboot_get upgrade_available)" = 1 ]; then
+		uboot_set upgrade_available 0 bootcount 0 ||
+			say "WARNING: could not end U-Boot's boot counting"
 	fi
 }
 
@@ -598,6 +697,18 @@ cmd_status() {
 		echo "$_w  $_s (kernel $(set_kver "$_s"), $_b)"
 	done
 	echo "running   ${_run:-unknown}"
+	if [ "$(id -u)" != 0 ]; then
+		echo "U-Boot    (run as root to read U-Boot's boot counting)"
+	elif uboot_env_ok; then
+		if [ "$(uboot_get upgrade_available)" = 1 ]; then
+			echo "U-Boot    trying the default set, boot $(uboot_get bootcount) of $(uboot_get bootlimit)"
+		else
+			echo "U-Boot    falls back to previous after $(uboot_get bootlimit) failed boots"
+		fi
+	else
+		echo "U-Boot    no boot counting (not the Citronics U-Boot, or no saved environment)"
+	fi
+	[ -s "$VARDIR/failed-boot-sets" ] && echo "failed    $(tail -1 "$VARDIR/failed-boot-sets")"
 	echo "/boot     $(avail_kb) KB free"
 }
 
