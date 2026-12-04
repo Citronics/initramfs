@@ -212,6 +212,9 @@ setup_usb_network_configfs() {
 	# Link the network instance to the configuration
 	ln -s $CONFIGFS/g1/functions/"$usb_network_function" $CONFIGFS/g1/configs/c.1 \
 		|| echo_kmsg "  Couldn't symlink $usb_network_function"
+
+	# Bound to the USB device controller, the gadget appears on the host
+	[ -z "$skip_udc" ] && setup_usb_configfs_udc
 }
 
 start_unudhcpd() {

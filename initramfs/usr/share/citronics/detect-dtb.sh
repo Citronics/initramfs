@@ -95,7 +95,7 @@ citronics_detect_dtb() {
 
 # citronics_set_extlinux_fdt <dtb> [conf]
 #
-# Copying the right DTB into /boot is only half the job: lk2nd loads whatever
+# Copying the right DTB into /boot is only half the job: U-Boot loads whatever
 # extlinux.conf's "fdt" line names, so a correct copy with a stale fdt line
 # still boots the wrong tree. Rewrite only lines that already point at a known
 # FP2 DTB, so unrelated entries in a multi-label config are left alone.

@@ -125,7 +125,7 @@ for DTB in $deviceinfo_dtb; do
   fi
 done
 
-# Copying the DTB is only half of it: lk2nd loads whatever extlinux.conf's
+# Copying the DTB is only half of it: U-Boot loads whatever extlinux.conf's
 # "fdt" line names, so a correct copy behind a stale fdt line still boots the
 # wrong tree — which is exactly the failure this hook is meant to make
 # impossible. Only lines already pointing at a known FP2 DTB are rewritten.
