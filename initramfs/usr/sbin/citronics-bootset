@@ -152,9 +152,16 @@ flush_boot() {
 	return 0
 }
 
-# Hard links cost no space; the copy is for sources on another filesystem.
-# Only for sources that nothing writes in place: boot sets, package files.
-place() { ln -f "$1" "$2" 2>/dev/null || cp "$1" "$2"; }
+# A file of another boot set is hard-linked: sets are never written in place,
+# and the link costs no space. Anything else is copied, so that /boot shares
+# no inode with the root filesystem, which an image build copies to a
+# separate /boot partition.
+place() {
+	case "$1" in
+	"$BOOT"/*) ln -f "$1" "$2" 2>/dev/null || cp "$1" "$2" ;;
+	*) cp "$1" "$2" ;;
+	esac
+}
 
 new_set_name() {
 	_n=$(cat "$VARDIR/bootset-serial" 2>/dev/null || echo 0)
