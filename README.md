@@ -21,7 +21,18 @@ The init is tested without a device: `sh tests/test-find-root.sh` (root search) 
 
 Releases are automatic: a push to `main` that changes `initramfs/`, `build.sh` or `release.sh` tags the next build (`v1.1.2.8` → `v1.1.2.9`), publishes the `.deb` as a GitHub release and asks [deb-packages](https://github.com/Citronics/deb-packages) to update the APT repository. To start a new series, push a tag above the latest one (`v1.1.3`, or `v1.1.3-rc1` for a prerelease) and run the `build-release` workflow; a lower tag would never reach devices.
 
-Installing or upgrading the package, and installing a kernel package, runs its kernel hooks: the kernel, a checked initramfs and the board's device tree (phone or carrier board, told apart by the battery) are copied to `/boot`, and the kernel installed last is the one that boots.
+## Kernel updates
+
+`/boot` holds boot sets: a directory `/boot/<kernel version>_<n>/` with a kernel, its initramfs and its device trees, written once and never changed. Installing a kernel package, or upgrading this package (which rebuilds the initramfs), makes a new boot set with `citronics-bootset`, then points `extlinux.conf` at it by replacing the file in one rename. An update that fails or is cut off at any point, by a full `/boot`, an invalid initramfs or a power cut, leaves `extlinux.conf` naming the set that booted before, and apt reports the error. The kernel installed last is the one that boots.
+
+- `extlinux.conf` keeps its labels. Those whose kernel is a boot set, or `/zImage` (the layout of images made before boot sets), follow each update, with `citronics.bootset=<set>` on their command line; other labels are left alone.
+- The label `previous` boots the last set known to have booted: `citronics-boot-ok.timer` marks the running set 90 s after boot. At the U-Boot prompt, `setenv pxe_label_override previous; boot` starts it.
+- The device tree of a set comes from the kernel package, under the names the labels use; the board detection (phone or carrier board, told apart by the battery) changes them when no label names the right one.
+- Before a kernel package is unpacked, `/boot` is freed of what no label needs, and of the previous set when `/boot` cannot hold three; with still too little room, the install fails before anything changed. A 128 MB `/boot` keeps a previous set; the 50 MB one of images made before 2026-07-22 keeps it only until the next update.
+- apt keeps the kernel packages of the default and previous sets (`/etc/apt/apt.conf.d/01citronics-boot-kernels`), and refuses to remove the default one's.
+- initramfs-tools' own kernel hook is diverted: the initramfs of a new kernel is generated once, by this package's hook.
+
+`citronics-bootset status` shows the sets, `citronics-bootset check` checks what the default label loads. `sh tests/test-bootset.sh` tests the updates without a device, an update killed at each step included.
 
 ## Kernel command line params
 

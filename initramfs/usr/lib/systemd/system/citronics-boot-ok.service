@@ -1,0 +1,8 @@
+[Unit]
+Description=Mark the running boot set as one that boots
+Documentation=file:/usr/sbin/citronics-bootset
+ConditionPathExists=/boot/extlinux/extlinux.conf
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/citronics-bootset mark-good

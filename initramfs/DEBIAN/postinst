@@ -48,15 +48,28 @@ if [ "$1" = configure ] && [ -f "$CONF" ] &&
 	sed -i -E '/^(timeout 1|menu title boot prev kernel)$/d' "$CONF"
 fi
 
-# An upgrade changes the init scripts and hooks, which only reach the boot
-# partition through a new initramfs. update-initramfs -u has nothing to
-# update (the hook renames initrd.img-* to /boot/initramfs.gz), so the
-# initramfs of the kernel on the boot partition is created again; the
-# post-update hook validates it before it replaces /boot/initramfs.gz.
+# Marks the running boot set good once the system is up, which keeps it as
+# the fallback of the next update.
+if [ "$1" = configure ] && command -v systemctl >/dev/null; then
+	systemctl enable citronics-boot-ok.timer >/dev/null 2>&1 || true
+	if [ -d /run/systemd/system ]; then
+		systemctl daemon-reload >/dev/null 2>&1 || true
+		systemctl start citronics-boot-ok.timer >/dev/null 2>&1 || true
+	fi
+fi
+
+# An upgrade changes the init scripts and hooks, which only reach /boot
+# through a new initramfs. update-initramfs -u has nothing to update (no
+# initrd.img-* stays in /boot), so the initramfs of the boot kernel is created
+# again; the post-update hook makes it a new boot set (citronics-bootset).
 if [ "$1" = configure ] && [ -n "$2" ] && [ -s "$STATE" ] && command -v update-initramfs >/dev/null; then
 	KVER=$(cat "$STATE")
 	if [ -d "/lib/modules/$KVER" ]; then
-		update-initramfs -c -k "$KVER" || echo "citronics-initramfs: could not rebuild the initramfs of $KVER" >&2
+		if citronics-bootset make-room "$KVER"; then
+			update-initramfs -c -k "$KVER" || echo "citronics-initramfs: could not rebuild the initramfs of $KVER" >&2
+		else
+			echo "citronics-initramfs: no room on /boot to rebuild the initramfs of $KVER" >&2
+		fi
 	fi
 fi
 exit 0

@@ -1,0 +1,605 @@
+#!/bin/sh
+# citronics-bootset: the boot sets of /boot and the extlinux.conf naming them.
+#
+# A boot set is a directory /boot/<kernel version>_<n>/ holding a kernel, its
+# initramfs and its device trees; it is written once and never modified.
+# U-Boot boots what extlinux.conf names, and extlinux.conf is only replaced
+# whole, by a rename, once the set it names is complete and on disk. An update
+# interrupted at any point (power cut, full disk, failed initramfs) leaves the
+# previous extlinux.conf naming the previous, untouched set.
+#
+# extlinux.conf keeps its labels. A label is managed when its kernel is a boot
+# set or the flat layout of images made before boot sets (/zImage,
+# /initramfs.gz, /<name>.dtb): an update points the kernel, initrd and fdt
+# lines of every managed label at the new set, and adds
+# citronics.bootset=<set> to its append line. The label "previous", a copy of
+# the default label, names the last set known to have booted; U-Boot boots it
+# when the default one fails (pxe_label_override=previous).
+#
+# Usage:
+#   citronics-bootset install <kver> [initramfs]  make <kver> the boot kernel
+#   citronics-bootset refresh <kver> <initramfs>  new initramfs for the boot kernel
+#   citronics-bootset make-room <kver>            free /boot for <kver>, or fail
+#   citronics-bootset mark-good                   the running set has booted
+#   citronics-bootset check                       the default label is bootable
+#   citronics-bootset status
+set -eu
+
+BOOT=${CITRONICS_BOOT:-/boot}
+CONF=$BOOT/extlinux/extlinux.conf
+CMDLINE=${CITRONICS_CMDLINE:-/proc/cmdline}
+VARDIR=${CITRONICS_VARDIR:-/var/lib/citronics-initramfs}
+STATE=$VARDIR/boot-kernel
+APT_CONF=${CITRONICS_APT_CONF:-/etc/apt/apt.conf.d/01citronics-boot-kernels}
+KLIB=${CITRONICS_KERNEL_LIB:-/usr/lib}
+MARKER="# citronics-bootset: the last boot set known to boot"
+FLAT=@flat
+
+deviceinfo_arch=""
+deviceinfo_dtb=""
+[ -f /usr/share/deviceinfo/deviceinfo ] && . /usr/share/deviceinfo/deviceinfo
+[ -f /etc/deviceinfo ] && . /etc/deviceinfo
+case "$deviceinfo_arch" in
+aarch64 | arm64) KIMG=Image.gz ;;
+*) KIMG=zImage ;;
+esac
+
+say() { echo "citronics-bootset: $*" >&2; }
+die() {
+	say "ERROR: $*"
+	exit 1
+}
+
+# Test hook: kill the update at a named point, as a power cut would.
+fault() {
+	if [ "${CITRONICS_BOOTSET_FAULT:-}" = "$1" ]; then
+		say "fault injected at $1"
+		kill -KILL $$
+	fi
+}
+
+is_set_name() { printf '%s\n' "$1" | grep -qE '^[A-Za-z0-9.+~-]+_[0-9]+$'; }
+
+# The set a kernel path belongs to: a set name, $FLAT, or nothing.
+set_of_path() {
+	case "$1" in
+	/"$KIMG") echo "$FLAT" ;;
+	/*/"$KIMG")
+		_s=${1#/}
+		_s=${_s%/"$KIMG"}
+		is_set_name "$_s" && echo "$_s"
+		;;
+	esac
+	return 0
+}
+
+set_dir() { if [ "$1" = "$FLAT" ]; then echo "$BOOT"; else echo "$BOOT/$1"; fi; }
+
+# The flat layout's kernel is the boot kernel recorded before the first boot
+# set, kept in flat-kernel once a set is the boot kernel.
+set_kver() {
+	if [ "$1" = "$FLAT" ]; then
+		cat "$VARDIR/flat-kernel" 2>/dev/null || cat "$STATE" 2>/dev/null || true
+	else
+		echo "${1%_*}"
+	fi
+}
+
+default_label() { awk '$1 == "default" { print $2; exit }' "${1:-$CONF}"; }
+
+# label_value <label> <key regex> [conf]
+label_value() {
+	awk -v want="$1" -v key="^($2)\$" '
+		$1 == "label" { cur = $2; next }
+		cur == want && $1 ~ key { print $2; exit }
+	' "${3:-$CONF}"
+}
+
+current_set() {
+	[ -f "$CONF" ] || return 0
+	_d=$(default_label)
+	[ -n "$_d" ] || return 0
+	set_of_path "$(label_value "$_d" 'kernel|linux')"
+}
+
+previous_set() {
+	[ -f "$CONF" ] || return 0
+	set_of_path "$(label_value previous 'kernel|linux')"
+}
+
+running_set() {
+	sed -n 's/.*citronics\.bootset=\([^ ]*\).*/\1/p' "$CMDLINE" 2>/dev/null || true
+}
+
+# A set has booted when Linux marked it (mark-good), when it is running now, or
+# when it is the flat layout, which booted before boot sets existed.
+has_booted() {
+	[ "$1" = "$FLAT" ] && return 0
+	[ "$1" = "$(running_set)" ] && return 0
+	[ -e "$BOOT/$1/booted" ]
+}
+
+avail_kb() { df -Pk "$BOOT" | awk 'NR == 2 { print $4 }'; }
+size_kb() { du -k "$1" 2>/dev/null | cut -f1; }
+
+valid_kernel() {
+	[ -s "$1" ] || return 1
+	case "$KIMG" in
+	zImage) [ "$(od -An -tx1 -j36 -N4 "$1" | tr -d ' \n')" = 18286f01 ] ;;
+	# Compressed, or the arm64 Image header's magic
+	*) gzip -t "$1" 2>/dev/null || [ "$(od -An -tx1 -j56 -N4 "$1" | tr -d ' \n')" = 41524d64 ] ;;
+	esac
+}
+
+# Busybox's cpio: Ubuntu's initramfs-tools has none (3cpio).
+valid_initramfs() {
+	[ -s "$1" ] && gzip -t "$1" 2>/dev/null &&
+		gzip -dc "$1" | busybox cpio -t 2>/dev/null | grep -qxE '(\./)?init'
+}
+
+valid_dtb() { [ "$(od -An -tx1 -N4 "$1" 2>/dev/null | tr -d ' \n')" = d00dfeed ]; }
+
+# Makes what was written reach the disk, as U-Boot will read it. U-Boot reads
+# ext4 without replaying its journal: freezing the filesystem writes the
+# journal into the filesystem itself.
+flush_boot() {
+	sync
+	if mountpoint -q "$BOOT" 2>/dev/null &&
+		[ "$(stat -f -c %T "$BOOT")" = ext2/ext3 ] &&
+		command -v fsfreeze >/dev/null; then
+		fsfreeze -f "$BOOT" && { fsfreeze -u "$BOOT" || fsfreeze -u "$BOOT"; }
+	fi
+	return 0
+}
+
+# Hard links cost no space; the copy is for sources on another filesystem.
+# Only for sources that nothing writes in place: boot sets, package files.
+place() { ln -f "$1" "$2" 2>/dev/null || cp "$1" "$2"; }
+
+new_set_name() {
+	_n=$(cat "$VARDIR/bootset-serial" 2>/dev/null || echo 0)
+	for _x in "$BOOT"/*_[0-9]* "_$(running_set)"; do
+		_x=${_x##*_}
+		case "$_x" in '' | *[!0-9]*) continue ;; esac
+		[ "$_x" -gt "$_n" ] && _n=$_x
+	done
+	_n=$((_n + 1))
+	mkdir -p "$VARDIR"
+	echo "$_n" > "$VARDIR/bootset-serial"
+	echo "${1}_$_n"
+}
+
+# rewrite <in> <out> <set> <previous set or ""> <dtb to swap in or "">
+#
+# Points the managed labels at <set> and writes the "previous" label, a copy
+# of the default label pointing at <previous set>. The swap DTB replaces the
+# FP2 device tree of managed labels, as the board detection asks.
+rewrite() {
+	awk -v newset="$3" -v prevset="$4" -v swap="$5" -v kimg="$KIMG" \
+		-v deflabel="$(default_label "$1")" -v marker="$MARKER" -v flat="$FLAT" \
+		-v phone="qcom-msm8974pro-fairphone-fp2.dtb" \
+		-v rig="qcom-msm8974pro-fairphone-fp2-rig.dtb" '
+	function path(set, file) { return set == flat ? "/" file : "/" set "/" file }
+	function base(p,    a, n) { n = split(p, a, "/"); return a[n] }
+	function managed(p) {
+		return p == "/" kimg || p ~ ("^/[A-Za-z0-9.+~-]+_[0-9]+/" kimg "$")
+	}
+	function out(s) { print s; last = s }
+	function fix(line, set, doswap,    f, n, ws, b, i, args) {
+		n = split(line, f)
+		match(line, /^[ \t]*/)
+		ws = substr(line, 1, RLENGTH)
+		if (f[1] == "kernel" || f[1] == "linux")
+			return ws f[1] " " path(set, kimg)
+		if (f[1] == "initrd")
+			return ws f[1] " " path(set, "initramfs.gz")
+		if (f[1] == "fdt" || f[1] == "devicetree") {
+			b = base(f[2])
+			if (doswap && swap != "" && (b == phone || b == rig))
+				b = swap
+			return ws f[1] " " path(set, b)
+		}
+		if (f[1] == "append") {
+			args = ""
+			for (i = 2; i <= n; i++)
+				if (f[i] !~ /^citronics\.bootset=/)
+					args = args " " f[i]
+			if (set != flat)
+				args = args " citronics.bootset=" set
+			return ws "append" args
+		}
+		return line
+	}
+	function flush(    i, m, k, f, hasappend) {
+		if (!n) return
+		m = 0
+		for (i = 1; i <= n; i++) {
+			split(buf[i], f)
+			if (f[1] == "kernel" || f[1] == "linux") m = managed(f[2])
+		}
+		if (name == deflabel && m) {
+			dn = n
+			for (i = 1; i <= n; i++) dbuf[i] = buf[i]
+		}
+		if (name != "previous") {
+			hasappend = 0
+			for (i = 1; i <= n; i++) {
+				split(buf[i], f)
+				if (f[1] == "append") hasappend = 1
+				out(m ? fix(buf[i], newset, 1) : buf[i])
+			}
+			if (m && !hasappend && newset != flat)
+				out("\tappend citronics.bootset=" newset)
+		}
+		n = 0
+	}
+	$0 == marker { next }
+	$1 == "label" { flush(); name = $2; buf[++n] = $0; next }
+	{ if (n) buf[++n] = $0; else out($0) }
+	END {
+		flush()
+		if (prevset != "" && dn) {
+			if (last != "") print ""
+			print marker
+			print "label previous"
+			hasappend = 0
+			for (i = 2; i <= dn; i++) {
+				split(dbuf[i], f)
+				if (f[1] == "append") hasappend = 1
+				if (f[1] == "" || f[1] ~ /^#/) continue
+				print fix(dbuf[i], prevset, 0)
+			}
+			if (!hasappend && prevset != flat)
+				print "\tappend citronics.bootset=" prevset
+		}
+	}
+	' "$1" > "$2"
+}
+
+# The files every label of <conf> loads, one "label key path" per line.
+label_files() {
+	awk '
+		$1 == "label" { cur = $2; next }
+		cur != "" && $1 ~ /^(kernel|linux|initrd|fdt|devicetree)$/ { print cur, $1, $2 }
+	' "$1"
+}
+
+# Every managed label of <conf> can load what it names. With "previous", only
+# that label is checked.
+conf_ok() {
+	label_files "$1" | while read -r _l _k _p; do
+		[ -n "${2:-}" ] && [ "$_l" != "$2" ] && continue
+		[ -z "${2:-}" ] && [ "$_l" = previous ] && continue
+		_s=$(set_of_path "$(label_value "$_l" 'kernel|linux' "$1")")
+		[ -n "$_s" ] || continue
+		_f=$BOOT$_p
+		case "$_k" in
+		kernel | linux) valid_kernel "$_f" ;;
+		initrd) [ -s "$_f" ] ;;
+		*) valid_dtb "$_f" ;;
+		esac || {
+			say "$_l: $_k $_p is missing or invalid"
+			return 1
+		}
+	done
+}
+
+write_apt_protection() {
+	_kv=""
+	for _s in $(current_set) $(previous_set); do
+		_v=$(set_kver "$_s")
+		[ -n "$_v" ] && _kv="$_kv $_v"
+	done
+	_kv=$(printf '%s\n' $_kv | sort -u)
+	_tmp="$APT_CONF.tmp"
+	{
+		echo "// Written by citronics-bootset: the kernels of the boot sets that"
+		echo "// /boot/extlinux/extlinux.conf names, which apt must not remove."
+		echo "APT::NeverAutoRemove {"
+		for _v in $_kv; do
+			printf '  "^linux-(image|modules)-%s$";\n' "$(printf '%s' "$_v" | sed 's/[.+]/\\&/g')"
+		done
+		echo "};"
+	} > "$_tmp" && mv -f "$_tmp" "$APT_CONF" || say "could not write $APT_CONF"
+}
+
+# Replaces extlinux.conf by <new conf>: the one step that changes what boots.
+# Callers run it in conditions, where set -e does not apply: every step before
+# the rename checks its own result. Fails only when nothing was changed.
+commit() {
+	sync
+	# Keeps the old configuration's inode allocated, so that no order in
+	# which the rename's blocks reach the disk shows U-Boot a freed inode.
+	ln -f "$CONF" "$CONF.old" || return 1
+	flush_boot
+	fault before-rename
+	mv -f "$1" "$CONF" || return 1
+	fault after-rename
+	flush_boot
+	record
+}
+
+# Records what extlinux.conf boots: the boot kernel, and the kernels apt keeps.
+record() {
+	_cur=$(current_set)
+	if [ -n "$_cur" ]; then
+		mkdir -p "$VARDIR"
+		set_kver "$_cur" > "$STATE.tmp" && mv -f "$STATE.tmp" "$STATE"
+	fi
+	if [ "$(previous_set)" != "$FLAT" ] && [ "$_cur" != "$FLAT" ]; then
+		rm -f "$VARDIR/flat-kernel"
+	fi
+	write_apt_protection
+}
+
+# Removes from /boot what extlinux.conf no longer names: sets, flat kernels,
+# initramfs and device trees, and the files kernel packages leave there.
+# Of the vmlinuz-<kver> kernel packages put there, only <keep>'s stays.
+prune() {
+	_keep=${1:-}
+	_refs=$(label_files "$CONF" | awk '{ print $3 }')
+	for _d in "$BOOT"/*/; do
+		_n=$(basename "$_d")
+		is_set_name "$_n" || continue
+		printf '%s\n' "$_refs" | grep -q "^/$_n/" && continue
+		say "removing boot set $_n"
+		rm -rf "${_d%/}"
+	done
+	for _f in "$BOOT/$KIMG" "$BOOT/initramfs.gz" "$BOOT"/*.dtb; do
+		[ -f "$_f" ] || continue
+		printf '%s\n' "$_refs" | grep -qx "/${_f##*/}" && continue
+		say "removing ${_f##*/}"
+		rm -f "$_f"
+	done
+	rm -f "$BOOT"/initrd.img-* "$BOOT"/System.map-* "$BOOT"/config-*
+	for _f in "$BOOT"/vmlinuz-*; do
+		[ -f "$_f" ] || continue
+		[ "$_f" = "$BOOT/vmlinuz-$_keep" ] && continue
+		say "removing ${_f##*/}"
+		rm -f "$_f"
+	done
+	sync
+}
+
+# Commits <new set> as the boot set of every managed label. The previous label
+# names the current set if it has booted, else keeps what it named. Fails only
+# when extlinux.conf was left as it was.
+switch_to() {
+	_new=$1 _swap=${2:-}
+	_cur=$(current_set)
+	_prev=$(previous_set)
+	if [ -n "$_cur" ] && [ -f "$(set_dir "$_cur")/$KIMG" ] && has_booted "$_cur"; then
+		_prev=$_cur
+	fi
+	if [ "$_prev" = "$FLAT" ] && [ ! -s "$VARDIR/flat-kernel" ] && [ -s "$STATE" ]; then
+		cp "$STATE" "$VARDIR/flat-kernel" || return 1
+	fi
+	_tmp="$CONF.new"
+	rewrite "$CONF" "$_tmp" "$_new" "$_prev" "$_swap" || return 1
+	if ! conf_ok "$_tmp"; then
+		rm -f "$_tmp"
+		return 1
+	fi
+	if [ -n "$_prev" ] && ! conf_ok "$_tmp" previous; then
+		say "WARNING: the previous boot set $_prev is incomplete, no fallback kept"
+		rewrite "$CONF" "$_tmp" "$_new" "" "$_swap" || return 1
+		_prev=""
+	fi
+	commit "$_tmp" || return 1
+	[ -n "$_prev" ] || say "WARNING: no previous boot set to fall back to"
+	prune || say "WARNING: could not clean up /boot"
+	return 0
+}
+
+drop_previous() {
+	_cur=$(current_set)
+	[ -n "$(previous_set)" ] && [ -n "$_cur" ] || return 0
+	say "WARNING: /boot is too small to keep the previous boot set: removing it"
+	rewrite "$CONF" "$CONF.new" "$_cur" "" "" && commit "$CONF.new" ||
+		die "could not remove the previous boot set"
+	prune || true
+}
+
+# The DTBs the managed labels of <conf> load from set <set>.
+set_dtbs() {
+	label_files "$1" | awk -v p="^/$2/" '$2 ~ /^(fdt|devicetree)$/ && $3 ~ p { n = split($3, a, "/"); print a[n] }' | sort -u
+}
+
+# The device tree board detection asks for, when no managed label has it.
+swap_dtb() {
+	[ -f /usr/share/citronics/detect-dtb.sh ] || return 0
+	. /usr/share/citronics/detect-dtb.sh
+	_det=$(citronics_detect_dtb "$1") || return 0
+	[ -n "$_det" ] || return 0
+	_have=$(label_files "$CONF" | awk '$2 ~ /^(fdt|devicetree)$/ { n = split($3, a, "/"); print a[n] }')
+	printf '%s\n' "$_have" | grep -qx "$_det" && return 0
+	printf '%s\n' "$_have" | grep -qxE "$FP2_PHONE_DTB|$FP2_RIG_DTB" || return 0
+	echo "$_det"
+}
+
+fail_build() {
+	if [ -n "${_kmoved:-}" ] && [ -f "$1/$KIMG" ]; then
+		mv -f "$1/$KIMG" "$_kmoved"
+	fi
+	rm -rf "$1"
+	sync
+	die "$2; /boot NOT switched, the previous kernel stays the boot kernel"
+}
+
+# build <kver> <initramfs> <kernel source> <dtb source dir...>
+build_and_switch() {
+	_kver=$1 _initrd=$2 _ksrc=$3
+	shift 3
+	[ -f "$CONF" ] || die "no $CONF"
+	_name=$(new_set_name "$_kver")
+	_dir=$BOOT/$_name
+	_kmoved=""
+	valid_kernel "$_ksrc" || die "the kernel $_ksrc is not a valid $KIMG; /boot NOT switched"
+	mkdir "$_dir" || die "cannot create $_dir"
+	# The package's vmlinuz-<kver> moves into the set rather than being
+	# linked: a set shares no inode with a file anything else may rewrite.
+	if [ "$_ksrc" = "$BOOT/vmlinuz-$_kver" ]; then
+		mv "$_ksrc" "$_dir/$KIMG" || fail_build "$_dir" "cannot move $_ksrc"
+		_kmoved=$_ksrc
+	else
+		place "$_ksrc" "$_dir/$KIMG" || fail_build "$_dir" "cannot write the kernel (out of space on /boot?)"
+	fi
+	valid_kernel "$_dir/$KIMG" || fail_build "$_dir" "the kernel $_ksrc is not a valid $KIMG"
+	if [ "${_initrd#"$BOOT"/}" != "$_initrd" ]; then
+		mv "$_initrd" "$_dir/initramfs.gz" || fail_build "$_dir" "cannot move $_initrd"
+	else
+		cp "$_initrd" "$_dir/initramfs.gz" || fail_build "$_dir" "cannot write the initramfs (out of space on /boot?)"
+	fi
+	valid_initramfs "$_dir/initramfs.gz" || fail_build "$_dir" "the initramfs for $_kver is truncated or invalid (out of space on /boot?)"
+	fault set-kernel-initramfs
+
+	_swap=$(swap_dtb "$_kver")
+	rewrite "$CONF" "$CONF.new" "$_name" "" "$_swap"
+	for _b in $(set_dtbs "$CONF.new" "$_name"); do
+		_src=""
+		for _sd in "$@"; do
+			if [ -f "$_sd/$_b" ]; then
+				_src=$_sd/$_b
+				break
+			fi
+		done
+		[ -n "$_src" ] || fail_build "$_dir" "device tree $_b not found in ${*}"
+		place "$_src" "$_dir/$_b" || fail_build "$_dir" "cannot write $_b (out of space on /boot?)"
+		valid_dtb "$_dir/$_b" || fail_build "$_dir" "$_b is not a valid device tree"
+	done
+	rm -f "$CONF.new"
+	sync
+	fault set-complete
+	switch_to "$_name" "$_swap" || fail_build "$_dir" "the new extlinux.conf does not boot"
+	say "boot kernel $_kver, boot set $_name"
+}
+
+cmd_install() {
+	_kver=$1 _initrd=${2:-}
+	# An install cut short leaves the package's kernel in a set that
+	# extlinux.conf does not name: take it back.
+	if [ ! -f "$BOOT/vmlinuz-$_kver" ]; then
+		for _d in "$BOOT/${_kver}"_*; do
+			[ -f "$_d/$KIMG" ] || continue
+			_n=${_d##*/}
+			is_set_name "$_n" && [ "${_n%_*}" = "$_kver" ] || continue
+			label_files "$CONF" | awk '{ print $3 }' | grep -q "^/$_n/" && continue
+			say "taking the kernel back from the unfinished boot set $_n"
+			mv "$_d/$KIMG" "$BOOT/vmlinuz-$_kver"
+			break
+		done
+	fi
+	if [ ! -f "$BOOT/vmlinuz-$_kver" ]; then
+		if [ "$(set_kver "$(current_set)")" = "$_kver" ]; then
+			say "$_kver is the boot kernel already"
+			record
+			prune || true
+			return 0
+		fi
+		die "$BOOT/vmlinuz-$_kver not found: reinstall the package of kernel $_kver"
+	fi
+	rm -f "$BOOT/System.map-$_kver" "$BOOT/config-$_kver"
+	if [ -z "$_initrd" ]; then
+		_initrd=$BOOT/initrd.img-$_kver
+		rm -f "$_initrd"
+		CITRONICS_BOOTSET_BUILD=$_kver update-initramfs -c -k "$_kver" ||
+			say "update-initramfs failed for $_kver"
+		[ -f "$_initrd" ] || die "no initramfs generated for $_kver; /boot NOT switched"
+	fi
+	build_and_switch "$_kver" "$_initrd" "$BOOT/vmlinuz-$_kver" \
+		"$KLIB/linux-image-$_kver" "$KLIB/linux-image-$_kver/qcom"
+}
+
+cmd_refresh() {
+	_kver=$1 _initrd=$2
+	_cur=$(current_set)
+	[ -n "$_cur" ] && [ "$(set_kver "$_cur")" = "$_kver" ] || return 0
+	_cd=$(set_dir "$_cur")
+	_ksrc=$_cd/$KIMG
+	[ -f "$BOOT/vmlinuz-$_kver" ] && _ksrc=$BOOT/vmlinuz-$_kver
+	build_and_switch "$_kver" "$_initrd" "$_ksrc" \
+		"$KLIB/linux-image-$_kver" "$KLIB/linux-image-$_kver/qcom" "$_cd"
+}
+
+cmd_make_room() {
+	_kver=$1
+	[ -f "$CONF" ] || return 0
+	say "making room on /boot for kernel $_kver"
+	prune "$_kver"
+	_cur=$(current_set)
+	_cd=$(set_dir "${_cur:-$FLAT}")
+	if [ -n "$_cur" ] && [ -f "$_cd/initramfs.gz" ]; then
+		_need=$(($(size_kb "$_cd/initramfs.gz") + 512))
+		# A kernel package unpacks a new vmlinuz-<kver>, even over the same
+		# version.
+		if [ -n "${DEB_MAINT_PARAMS+x}" ] || [ "$(set_kver "$_cur")" != "$_kver" ]; then
+			_need=$((_need + $(size_kb "$_cd/$KIMG")))
+		fi
+	else
+		_need=24000
+	fi
+	_avail=$(avail_kb)
+	if [ "$_avail" -lt "$_need" ]; then
+		drop_previous
+		_avail=$(avail_kb)
+	fi
+	if [ "$_avail" -lt "$_need" ]; then
+		say "ERROR: /boot has $_avail KB free, kernel $_kver needs about $_need KB."
+		say "ERROR: nothing was changed; free /boot and retry."
+		exit 1
+	fi
+	say "/boot has $_avail KB free, about $_need KB needed"
+}
+
+cmd_mark_good() {
+	_run=$(running_set)
+	[ -n "$_run" ] && [ -d "$BOOT/$_run" ] || return 0
+	if [ ! -e "$BOOT/$_run/booted" ]; then
+		: > "$BOOT/$_run/booted"
+		flush_boot
+	fi
+	_cur=$(current_set)
+	if [ -n "$_cur" ] && [ "$_cur" != "$_run" ]; then
+		say "WARNING: running boot set $_run, not the default $_cur: $_cur failed to boot"
+	fi
+}
+
+cmd_check() {
+	[ -f "$CONF" ] || die "no $CONF"
+	_d=$(default_label)
+	[ -n "$_d" ] || die "no default label in $CONF"
+	[ -n "$(label_value "$_d" 'kernel|linux')" ] || die "the default label $_d has no kernel"
+	label_files "$CONF" | awk -v d="$_d" '$1 == d' | while read -r _l _k _p; do
+		case "$_k" in
+		kernel | linux) valid_kernel "$BOOT$_p" ;;
+		initrd) valid_initramfs "$BOOT$_p" ;;
+		*) valid_dtb "$BOOT$_p" ;;
+		esac || die "$_d: $_k $_p is missing or invalid"
+		echo "OK: $_d $_k $_p"
+	done
+}
+
+cmd_status() {
+	_cur=$(current_set)
+	_prev=$(previous_set)
+	_run=$(running_set)
+	for _s in "$_cur" "$_prev"; do
+		[ -n "$_s" ] || continue
+		if [ "$_s" = "$_cur" ]; then _w="default "; else _w="previous"; fi
+		_b="not booted yet"
+		has_booted "$_s" && _b="booted"
+		echo "$_w  $_s (kernel $(set_kver "$_s"), $_b)"
+	done
+	echo "running   ${_run:-unknown}"
+	echo "/boot     $(avail_kb) KB free"
+}
+
+case "${1:-}" in
+install) [ $# -ge 2 ] || die "usage: $0 install <kver> [initramfs]"; cmd_install "$2" "${3:-}" ;;
+refresh) [ $# -eq 3 ] || die "usage: $0 refresh <kver> <initramfs>"; cmd_refresh "$2" "$3" ;;
+make-room) [ $# -eq 2 ] || die "usage: $0 make-room <kver>"; cmd_make_room "$2" ;;
+mark-good) cmd_mark_good ;;
+check) cmd_check ;;
+status) cmd_status ;;
+*) die "usage: $0 install|refresh|make-room|mark-good|check|status" ;;
+esac

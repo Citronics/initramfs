@@ -1,0 +1,17 @@
+#!/bin/sh
+# Refuses to remove the kernel package of the default boot set: the set would
+# still boot, without the modules of /lib/modules.
+set -eu
+
+KVER="${1:-}"
+case "${DEB_MAINT_PARAMS:-}" in
+remove* | purge*) ;;
+*) exit 0 ;;
+esac
+[ -n "$KVER" ] && [ -s /var/lib/citronics-initramfs/boot-kernel ] || exit 0
+[ "$(cat /var/lib/citronics-initramfs/boot-kernel)" = "$KVER" ] || exit 0
+[ -n "${CITRONICS_REMOVE_BOOT_KERNEL:-}" ] && exit 0
+
+echo "ERROR: $KVER is the boot kernel (citronics-bootset status); install another kernel first," >&2
+echo "ERROR: or remove it anyway with CITRONICS_REMOVE_BOOT_KERNEL=1." >&2
+exit 1

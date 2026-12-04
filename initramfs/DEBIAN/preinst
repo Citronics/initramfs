@@ -1,0 +1,12 @@
+#!/bin/sh
+set -e
+# zz-citronics-boot generates the initramfs of a kernel being installed, in
+# the room citronics-bootset made for it on /boot. initramfs-tools' own kernel
+# hook would generate a second one first, which a small /boot cannot hold:
+# renamed with a dot, run-parts skips it.
+if [ "$1" = install ] || [ "$1" = upgrade ]; then
+	dpkg-divert --package citronics-initramfs --rename \
+		--divert /etc/kernel/postinst.d/initramfs-tools.citronics \
+		--add /etc/kernel/postinst.d/initramfs-tools >/dev/null
+fi
+exit 0

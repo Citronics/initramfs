@@ -1,0 +1,8 @@
+[Unit]
+Description=Mark the running boot set as one that boots, once the system is up
+
+[Timer]
+OnBootSec=90s
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,15 @@
+#!/bin/sh
+set -e
+if [ "$1" = remove ] || [ "$1" = purge ]; then
+	if command -v systemctl >/dev/null; then
+		systemctl disable citronics-boot-ok.timer >/dev/null 2>&1 || true
+	fi
+fi
+if [ "$1" = remove ] || [ "$1" = abort-install ] || [ "$1" = abort-upgrade ] || [ "$1" = disappear ]; then
+	dpkg-divert --package citronics-initramfs --rename \
+		--remove /etc/kernel/postinst.d/initramfs-tools >/dev/null
+fi
+if [ "$1" = purge ]; then
+	rm -f /etc/apt/apt.conf.d/01citronics-boot-kernels
+fi
+exit 0
