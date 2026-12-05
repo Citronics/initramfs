@@ -138,8 +138,10 @@ debug_shell() {
         active_console="tty1"
     fi
 
-    # Prevent sysrq help messages from being printed to serial
-    echo 0 > /proc/sys/kernel/sysrq
+    # SysRq reboot only (break, then b on the UART): the way out of the debug
+    # shell on a board nobody can power-cycle. Other keys stay off, so line
+    # noise prints at most the SysRq help.
+    echo 128 > /proc/sys/kernel/sysrq
 
     # Getty on the display
     run_getty "$active_console"
@@ -291,7 +293,7 @@ get_usb_udc() {
 
 run_getty() {
     {
-        while /bin/getty -n -l /sbin/citronics_getty "$1" 115200 vt100; do
+        while getty -n -l /sbin/citronics_getty "$1" 115200 vt100; do
             sleep 0.2
         done
     } &
