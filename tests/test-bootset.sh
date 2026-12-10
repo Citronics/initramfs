@@ -332,6 +332,15 @@ bs migrate
 check "exit status" 0 "$?"
 check "extlinux.conf unchanged" "" "$(diff "$T/conf.rc" "$C")"
 
+echo "migrate with the default line after the labels: refused"
+restore_mig
+{ grep -v '^default' "$T/conf.fdt"; echo "default lime-rig"; } > "$C"
+cp "$C" "$T/conf.late"
+sh "$BS" migrate 2>>"$T/log"
+check "exit status" 1 "$?"
+check "extlinux.conf unchanged" "" "$(diff "$T/conf.late" "$C")"
+check "no temporary files" "$(ls "$T/boot.mig/extlinux")" "$(ls "$B/extlinux")"
+
 echo "migrate with lime-rig alone"
 restore_mig
 awk '/^label postmarketOS/{s=1} /^# The carrier board/{s=0} !s' "$T/conf.fdt" | sed 's/^default .*/default lime-rig/' > "$C"
