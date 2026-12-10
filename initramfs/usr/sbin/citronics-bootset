@@ -232,24 +232,21 @@ new_set_name() {
 	echo "${1}_$_n"
 }
 
-# rewrite <in> <out> <set> <previous set or ""> <dtb to swap in or "">
+# rewrite <in> <out> <set> <previous set or "">
 #
 # Points the managed labels at <set> and writes the "previous" label, a copy
-# of the default label pointing at <previous set>. The swap DTB replaces the
-# FP2 device tree of managed labels, as the board detection asks.
+# of the default label pointing at <previous set>.
 rewrite() {
-	awk -v newset="$3" -v prevset="$4" -v swap="$5" -v kimg="$KIMG" \
+	awk -v newset="$3" -v prevset="$4" -v kimg="$KIMG" \
 		-v deflabel="$(default_label "$1")" -v marker="$MARKER" -v flat="$FLAT" \
-		-v kargs="$KARGS" \
-		-v phone="qcom-msm8974pro-fairphone-fp2.dtb" \
-		-v rig="qcom-msm8974pro-fairphone-fp2-rig.dtb" '
+		-v kargs="$KARGS" '
 	function path(set, file) { return set == flat ? "/" file : "/" set "/" file }
 	function base(p,    a, n) { n = split(p, a, "/"); return a[n] }
 	function managed(p) {
 		return p == "/" kimg || p ~ ("^/[A-Za-z0-9.+~-]+_[0-9]+/" kimg "$")
 	}
 	function out(s) { print s; last = s }
-	function fix(line, set, doswap,    f, n, ws, b, i, args, k, ka, kv) {
+	function fix(line, set,    f, n, ws, i, args, k, ka, kv) {
 		n = split(line, f)
 		match(line, /^[ \t]*/)
 		ws = substr(line, 1, RLENGTH)
@@ -257,12 +254,8 @@ rewrite() {
 			return ws f[1] " " path(set, kimg)
 		if (f[1] == "initrd")
 			return ws f[1] " " path(set, "initramfs.gz")
-		if (f[1] == "fdt" || f[1] == "devicetree") {
-			b = base(f[2])
-			if (doswap && swap != "" && (b == phone || b == rig))
-				b = swap
-			return ws f[1] " " path(set, b)
-		}
+		if (f[1] == "fdt" || f[1] == "devicetree")
+			return ws f[1] " " path(set, base(f[2]))
 		if (f[1] == "fdtdir")
 			return ws f[1] " " path(set, "")
 		if (f[1] == "append") {
@@ -298,10 +291,10 @@ rewrite() {
 			for (i = 1; i <= n; i++) {
 				split(buf[i], f)
 				if (f[1] == "append") hasappend = 1
-				out(m ? fix(buf[i], newset, 1) : buf[i])
+				out(m ? fix(buf[i], newset) : buf[i])
 			}
 			if (m && !hasappend)
-				out(fix("\tappend", newset, 1))
+				out(fix("\tappend", newset))
 		}
 		n = 0
 	}
@@ -319,10 +312,10 @@ rewrite() {
 				split(dbuf[i], f)
 				if (f[1] == "append") hasappend = 1
 				if (f[1] == "" || f[1] ~ /^#/) continue
-				print fix(dbuf[i], prevset, 0)
+				print fix(dbuf[i], prevset)
 			}
 			if (!hasappend)
-				print fix("\tappend", prevset, 0)
+				print fix("\tappend", prevset)
 		}
 	}
 	' "$1" > "$2"
@@ -488,7 +481,7 @@ prune() {
 # names the current set if it has booted, else keeps what it named. Fails only
 # when extlinux.conf was left as it was.
 switch_to() {
-	_new=$1 _swap=${2:-}
+	_new=$1
 	_cur=$(current_set)
 	_prev=$(previous_set)
 	if [ -n "$_cur" ] && [ -f "$(set_dir "$_cur")/$KIMG" ] && has_booted "$_cur"; then
@@ -498,14 +491,14 @@ switch_to() {
 		cp "$STATE" "$VARDIR/flat-kernel" || return 1
 	fi
 	_tmp="$CONF.new"
-	rewrite "$CONF" "$_tmp" "$_new" "$_prev" "$_swap" || return 1
+	rewrite "$CONF" "$_tmp" "$_new" "$_prev" || return 1
 	if ! conf_ok "$_tmp"; then
 		rm -f "$_tmp"
 		return 1
 	fi
 	if [ -n "$_prev" ] && ! conf_ok "$_tmp" previous; then
 		say "WARNING: the previous boot set $_prev is incomplete, no fallback kept"
-		rewrite "$CONF" "$_tmp" "$_new" "" "$_swap" || return 1
+		rewrite "$CONF" "$_tmp" "$_new" "" || return 1
 		_prev=""
 	fi
 	# Before the switch: a switch without it would boot the new set with no
@@ -521,7 +514,7 @@ drop_previous() {
 	_cur=$(current_set)
 	[ -n "$(previous_set)" ] && [ -n "$_cur" ] || return 0
 	say "WARNING: /boot is too small to keep the previous boot set: removing it"
-	rewrite "$CONF" "$CONF.new" "$_cur" "" "" && commit "$CONF.new" ||
+	rewrite "$CONF" "$CONF.new" "$_cur" "" && commit "$CONF.new" ||
 		die "could not remove the previous boot set"
 	prune || true
 }
@@ -534,18 +527,6 @@ set_dtbs() {
 			printf '%s\n' $(fdtdir_dtbs)
 		fi
 	} | sort -u
-}
-
-# The device tree board detection asks for, when no managed label has it.
-swap_dtb() {
-	[ -f /usr/share/citronics/detect-dtb.sh ] || return 0
-	. /usr/share/citronics/detect-dtb.sh
-	_det=$(citronics_detect_dtb "$1") || return 0
-	[ -n "$_det" ] || return 0
-	_have=$(label_files "$CONF" | awk '$2 ~ /^(fdt|devicetree)$/ { n = split($3, a, "/"); print a[n] }')
-	printf '%s\n' "$_have" | grep -qx "$_det" && return 0
-	printf '%s\n' "$_have" | grep -qxE "$FP2_PHONE_DTB|$FP2_RIG_DTB" || return 0
-	echo "$_det"
 }
 
 fail_build() {
@@ -584,8 +565,7 @@ build_and_switch() {
 	valid_initramfs "$_dir/initramfs.gz" || fail_build "$_dir" "the initramfs for $_kver is truncated or invalid (out of space on /boot?)"
 	fault set-kernel-initramfs
 
-	_swap=$(swap_dtb "$_kver")
-	rewrite "$CONF" "$CONF.new" "$_name" "" "$_swap"
+	rewrite "$CONF" "$CONF.new" "$_name" ""
 	for _b in $(set_dtbs "$CONF.new" "$_name"); do
 		_src=""
 		for _sd in "$@"; do
@@ -601,7 +581,7 @@ build_and_switch() {
 	rm -f "$CONF.new"
 	sync
 	fault set-complete
-	switch_to "$_name" "$_swap" || fail_build "$_dir" "the new extlinux.conf does not boot"
+	switch_to "$_name" || fail_build "$_dir" "the new extlinux.conf does not boot"
 	say "boot kernel $_kver, boot set $_name"
 }
 
@@ -708,7 +688,7 @@ cmd_mark_good() {
 		say "WARNING: boot set $_cur did not boot, back to $_run"
 		mkdir -p "$VARDIR"
 		echo "$_cur $(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$VARDIR/failed-boot-sets"
-		rewrite "$CONF" "$CONF.new" "$_run" "" "" && commit "$CONF.new" ||
+		rewrite "$CONF" "$CONF.new" "$_run" "" && commit "$CONF.new" ||
 			die "could not make $_run the default boot set"
 		prune || true
 	fi
