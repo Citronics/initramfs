@@ -20,9 +20,11 @@ check() {					# check <what> <expected> <got>
 	fi
 }
 
+printf 'deviceinfo_arch="armv7"\n' > "$T/deviceinfo.fp2"
+printf 'deviceinfo_arch="aarch64"\ndeviceinfo_dtb=""\n' > "$T/deviceinfo.arm64"
 export CITRONICS_NO_UBOOT_ENV=1 CITRONICS_BOOT="$T/boot" CITRONICS_CMDLINE="$T/cmdline" \
 	CITRONICS_VARDIR="$T/var" CITRONICS_APT_CONF="$T/apt.conf" \
-	CITRONICS_KERNEL_LIB="$T/lib"
+	CITRONICS_KERNEL_LIB="$T/lib" CITRONICS_DEVICEINFO="$T/deviceinfo.fp2"
 B=$T/boot
 PHONE=qcom-msm8974pro-fairphone-fp2.dtb
 RIG=qcom-msm8974pro-fairphone-fp2-rig.dtb
@@ -326,6 +328,53 @@ awk '/^label postmarketOS/{s=1} /^# The carrier board/{s=0} !s' "$T/conf.fdt" | 
 bs migrate
 check "append of lime-rig" "1" "$(awk '$1=="label"{c=$2} c=="Fairphone2" && /cpufreq.default_governor=schedutil/' "$C" | wc -l)"
 check "boots" yes "$(boots)"
+
+echo "an arm64 board without deviceinfo_dtb is no Fairphone 2"
+export CITRONICS_DEVICEINFO="$T/deviceinfo.arm64"
+FP3=sdm632-fairphone-fp3.dtb
+rm -rf "$B" "$T/var" "$T/lib"; mkdir -p "$B/extlinux" "$T/var"
+cat > "$C" <<EOF
+default fp3
+
+label fp3
+	kernel /Image.gz
+	fdt /$FP3
+	initrd /initramfs.gz
+	append rootfs=UUID=r
+EOF
+echo 1.0 | gzip > "$B/Image.gz"; dtb 1.0 "$B/$FP3"; initrd 1.0 "$B/initramfs.gz"
+echo 1.0 > "$T/var/boot-kernel"; : > "$T/cmdline"
+echo 2.0 | gzip > "$B/vmlinuz-2.0"
+mkdir -p "$T/lib/linux-image-2.0/qcom"
+dtb 2.0-fp3 "$T/lib/linux-image-2.0/qcom/$FP3"
+dtb 2.0-phone "$T/lib/linux-image-2.0/qcom/$PHONE"; dtb 2.0-rig "$T/lib/linux-image-2.0/qcom/$RIG"
+initrd 2.0 "$T/i2.gz"
+bs install 2.0 "$T/i2.gz"
+check "fdt label follows the set" "/2.0_1/Image.gz /2.0_1/$FP3" "$(label_kernel fp3) $(label_key fp3 fdt)"
+check "the set holds only its tree" "Image.gz initramfs.gz $FP3" "$(ls "$B/2.0_1" | tr '\n' ' ' | sed 's/ $//')"
+check "boots" yes "$(boots)"
+sed -i "s|fdt /2.0_1/$FP3|fdtdir /2.0_1/|" "$C"
+check "fdtdir: one tree is enough" yes "$(boots)"
+echo "citronics.carrier=none citronics.bootset=2.0_1" > "$T/cmdline"
+cp "$C" "$T/conf.fp3"
+bs migrate
+check "migrate changes nothing" "" "$(diff "$T/conf.fp3" "$C")"
+
+echo "the initramfs hook copies both FP2 trees on the FP2 only"
+copy_dtb() {				# copy_dtb <deviceinfo>
+	rm -rf "$T/dest"; mkdir -p "$T/dest"
+	sed -e "s|/usr/share/initramfs-tools/hook-functions|/dev/null|" \
+		-e "s|/usr/share/carrierinfo/carrierinfo|$T/none|g" \
+		-e "s|/usr/share/deviceinfo/deviceinfo|$1|g" -e "s|/etc/deviceinfo|$T/none|g" \
+		-e "s|/usr/lib/linux-image-|$T/lib/linux-image-|g" \
+		"$HERE/../initramfs/etc/initramfs-tools/hooks/02-copy-dtb" > "$T/02-copy-dtb"
+	DESTDIR=$T/dest version=2.0 sh "$T/02-copy-dtb" >>"$T/log" 2>&1
+	ls "$T/dest/boot" 2>/dev/null | tr '\n' ' ' | sed 's/ $//'
+}
+check "FP2" "$PHONE $RIG" "$(copy_dtb "$T/deviceinfo.fp2")"
+check "arm64 without deviceinfo_dtb" "" "$(copy_dtb "$T/deviceinfo.arm64")"
+printf 'deviceinfo_arch="aarch64"\ndeviceinfo_dtb="%s"\n' "$FP3" > "$T/deviceinfo.fp3"
+check "FP3" "$FP3" "$(copy_dtb "$T/deviceinfo.fp3")"
 
 [ "$fail" = 0 ] && echo "all tests passed" || { echo "--- log"; cat "$T/log"; }
 exit "$fail"
