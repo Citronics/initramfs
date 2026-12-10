@@ -19,7 +19,10 @@
 # A label with fdtdir leaves the device tree to U-Boot, which loads
 # <fdtdir>/${fdtfile}. On the Fairphone 2 the Citronics U-Boot sets fdtfile at
 # every boot to the phone or the carrier board tree, from the hardware it
-# finds: each set holds both.
+# finds: each set holds both. That U-Boot adds citronics.carrier= to the
+# kernel command line. Booted by it, migrate replaces the two labels of the
+# older Fairphone 2 layout, postmarketOS and lime-rig, which load one fixed
+# tree each, by one label, Fairphone2, with fdtdir.
 #
 # Under the Citronics U-Boot, an update is a trial: it sets upgrade_available
 # in U-Boot's environment, U-Boot counts the boots and boots "previous" after
@@ -39,6 +42,7 @@
 #   citronics-bootset make-room <kver>            free /boot for <kver>, or fail
 #   citronics-bootset mark-good                   the running set has booted
 #   citronics-bootset check                       the default label is bootable
+#   citronics-bootset migrate                     one FP2 label, tree chosen by U-Boot
 #   citronics-bootset status
 set -eu
 
@@ -147,6 +151,9 @@ previous_set() {
 	[ -f "$CONF" ] || return 0
 	set_of_path "$(label_value previous 'kernel|linux')"
 }
+
+# The running U-Boot chooses the Fairphone 2 device tree.
+uboot_picks_dtb() { grep -q 'citronics\.carrier=' "$CMDLINE" 2>/dev/null; }
 
 running_set() {
 	sed -n 's/.*citronics\.bootset=\([^ ]*\).*/\1/p' "$CMDLINE" 2>/dev/null || true
@@ -327,6 +334,27 @@ label_files() {
 		$1 == "label" { cur = $2; next }
 		cur != "" && $1 ~ /^(kernel|linux|initrd|fdt|devicetree|fdtdir)$/ { print cur, $1, $2 }
 	' "$1"
+}
+
+# label_ok <conf> <label>: <label> has a kernel, and every file it loads is
+# there and valid. Prints what it checked.
+label_ok() {
+	[ -n "$(label_value "$2" 'kernel|linux' "$1")" ] || {
+		say "ERROR: the label $2 has no kernel"
+		return 1
+	}
+	label_files "$1" | awk -v d="$2" '$1 == d' | while read -r _l _k _p; do
+		case "$_k" in
+		kernel | linux) valid_kernel "$BOOT$_p" ;;
+		initrd) valid_initramfs "$BOOT$_p" ;;
+		fdtdir) valid_fdtdir "$BOOT$_p" ;;
+		*) valid_dtb "$BOOT$_p" ;;
+		esac || {
+			say "ERROR: $2: $_k $_p is missing or invalid"
+			return 1
+		}
+		echo "OK: $2 $_k $_p"
+	done
 }
 
 # Every managed label of <conf> can load what it names. With "previous", only
@@ -702,16 +730,139 @@ cmd_check() {
 	[ -f "$CONF" ] || die "no $CONF"
 	_d=$(default_label)
 	[ -n "$_d" ] || die "no default label in $CONF"
-	[ -n "$(label_value "$_d" 'kernel|linux')" ] || die "the default label $_d has no kernel"
-	label_files "$CONF" | awk -v d="$_d" '$1 == d' | while read -r _l _k _p; do
-		case "$_k" in
-		kernel | linux) valid_kernel "$BOOT$_p" ;;
-		initrd) valid_initramfs "$BOOT$_p" ;;
-		fdtdir) valid_fdtdir "$BOOT$_p" ;;
-		*) valid_dtb "$BOOT$_p" ;;
-		esac || die "$_d: $_k $_p is missing or invalid"
-		echo "OK: $_d $_k $_p"
+	label_ok "$CONF" "$_d" || exit 1
+}
+
+# label_args <label> <key> [conf]: what follows <key> on <label>'s <key> line.
+label_args() {
+	awk -v want="$1" -v key="$2" '
+		$1 == "label" { cur = $2; next }
+		cur == want && $1 == key { sub(/^[ \t]*[^ \t]+[ \t]*/, ""); print; exit }
+	' "${3:-$CONF}"
+}
+
+# The labels of the older Fairphone 2 layout: postmarketOS and lime-rig, when
+# managed and loading one of the two FP2 trees.
+fp2_fdt_labels() {
+	for _l in postmarketOS lime-rig; do
+		_t=$(label_value "$_l" 'fdt|devicetree')
+		case "${_t##*/}" in
+		"$FP2_PHONE_DTB" | "$FP2_RIG_DTB") ;;
+		*) continue ;;
+		esac
+		[ -n "$(set_of_path "$(label_value "$_l" 'kernel|linux')")" ] && echo "$_l"
 	done
+	return 0
+}
+
+# one_label <in> <out> <labels> <set> <append>
+#
+# Replaces <labels> by one label, Fairphone2, booting <set> with the device
+# tree U-Boot chooses, and makes it the default. The comments right above a
+# replaced label go with it; the comments and blank lines that end one stay
+# only when a kept label follows them.
+one_label() {
+	ONE_LABEL_APPEND=$5 awk -v drop=" $3 " -v set="$4" -v kimg="$KIMG" -v flat="$FLAT" '
+	function path(s, f) { return s == flat ? "/" f : "/" s "/" f }
+	/^[ \t]*#/ { held = held $0 "\n"; next }
+	$1 == "label" {
+		inlabel = 1
+		skip = index(drop, " " $2 " ") > 0
+		if (!skip) {
+			printf "%s%s", pending, held
+			pending = held = ""
+			print
+			next
+		}
+		pending = held = ""
+		if (!done) {
+			print "label Fairphone2"
+			print "\tkernel " path(set, kimg)
+			print "\tfdtdir " path(set, "")
+			print "\tinitrd " path(set, "initramfs.gz")
+			print "\tappend " ENVIRON["ONE_LABEL_APPEND"]
+			done = 1
+		}
+		next
+	}
+	skip && /^[ \t]*$/ { pending = pending held $0 "\n"; held = ""; next }
+	skip { pending = held = ""; next }
+	{ printf "%s", held; held = "" }
+	$1 == "default" && !inlabel { print "default Fairphone2"; next }
+	{ print }
+	END { if (!skip) printf "%s", held }
+	' "$1" > "$2"
+}
+
+# The label "previous" of <conf>, with its marker, as rewrite writes it.
+previous_label() {
+	awk -v marker="$MARKER" '
+		$0 == marker { next }
+		$1 == "label" { p = $2 == "previous"; if (p) print marker }
+		p
+	' "$1"
+}
+
+# Replaces the older Fairphone 2 layout by one label, Fairphone2, booting the
+# set the default label boots, when the running U-Boot chooses the device
+# tree. Changes extlinux.conf only to a configuration that check accepts.
+cmd_migrate() {
+	[ -f "$CONF" ] || return 0
+	if ! uboot_picks_dtb; then
+		say "U-Boot does not choose the device tree (no citronics.carrier= on the command line): extlinux.conf left as it is"
+		return 0
+	fi
+	_old=$(fp2_fdt_labels)
+	[ -n "$_old" ] || return 0
+	_old=$(echo $_old)
+	_d=$(default_label)
+	case " $_old " in
+	*" $_d "*) ;;
+	*)
+		say "the default label ${_d:-(none)} is not a Fairphone 2 label: extlinux.conf left as it is"
+		return 0
+		;;
+	esac
+	_cur=$(current_set)
+	_prev=$(previous_set)
+	_app=$(label_args postmarketOS append)
+	[ -n "$_app" ] || _app=$(label_args "$_d" append)
+	one_label "$CONF" "$CONF.one" "$_old Fairphone2" "$_cur" "$_app" &&
+		rewrite "$CONF.one" "$CONF.new" "$_cur" "$_prev" || {
+		rm -f "$CONF.one" "$CONF.new"
+		die "could not write the new extlinux.conf: left as it is"
+	}
+	if ! label_ok "$CONF.new" Fairphone2 >/dev/null || ! conf_ok "$CONF.new"; then
+		rm -f "$CONF.one" "$CONF.new"
+		die "boot set $_cur cannot boot with the device tree U-Boot chooses: extlinux.conf left as it is"
+	fi
+	# The flat layout holds only the trees its labels name: a previous label
+	# on it keeps the one tree it loads.
+	if [ -n "$_prev" ] && ! conf_ok "$CONF.new" previous 2>/dev/null; then
+		{
+			rewrite "$CONF.one" "$CONF.new" "$_cur" "" &&
+				if [ -n "$(tail -n 1 "$CONF.new")" ]; then echo; fi >> "$CONF.new" &&
+				previous_label "$CONF" >> "$CONF.new"
+		} || {
+			rm -f "$CONF.one" "$CONF.new"
+			die "could not write the new extlinux.conf: left as it is"
+		}
+		if conf_ok "$CONF.new" previous 2>/dev/null; then
+			say "the previous label keeps its device tree: boot set $_prev lacks a Fairphone 2 tree"
+		else
+			say "WARNING: the previous boot set $_prev lacks a Fairphone 2 device tree, no fallback kept"
+			rewrite "$CONF.one" "$CONF.new" "$_cur" "" || {
+				rm -f "$CONF.one" "$CONF.new"
+				die "could not write the new extlinux.conf: left as it is"
+			}
+		fi
+	fi
+	rm -f "$CONF.one"
+	commit "$CONF.new" || {
+		rm -f "$CONF.new"
+		die "could not replace extlinux.conf: left as it is"
+	}
+	say "extlinux.conf: labels $_old replaced by Fairphone2, device tree chosen by U-Boot"
 }
 
 cmd_status() {
@@ -726,6 +877,20 @@ cmd_status() {
 		echo "$_w  $_s (kernel $(set_kver "$_s"), $_b)"
 	done
 	echo "running   ${_run:-unknown}"
+	if [ -f "$CONF" ]; then
+		_d=$(default_label)
+		_fd=$(label_value "$_d" fdtdir)
+		if [ -n "$_fd" ]; then
+			_w="device trees in $_fd, chosen by U-Boot"
+			uboot_picks_dtb || _w="$_w (but the running U-Boot does not choose: no citronics.carrier=)"
+		else
+			_w="device tree $(label_value "$_d" 'fdt|devicetree')"
+			[ -n "$(fp2_fdt_labels)" ] && uboot_picks_dtb && _w="$_w (citronics-bootset migrate makes U-Boot choose it)"
+		fi
+		echo "layout    label $_d, $_w"
+		_c=$(sed -n 's/.*citronics\.carrier=\([^ ]*\).*/\1/p' "$CMDLINE" 2>/dev/null || true)
+		[ -n "$_c" ] && echo "carrier   $_c (from U-Boot)"
+	fi
 	if [ "$(id -u)" != 0 ]; then
 		echo "U-Boot    (run as root to read U-Boot's boot counting)"
 	elif uboot_env_ok; then
@@ -747,6 +912,7 @@ refresh) [ $# -eq 3 ] || die "usage: $0 refresh <kver> <initramfs>"; cmd_refresh
 make-room) [ $# -eq 2 ] || die "usage: $0 make-room <kver>"; cmd_make_room "$2" ;;
 mark-good) cmd_mark_good ;;
 check) cmd_check ;;
+migrate) cmd_migrate ;;
 status) cmd_status ;;
-*) die "usage: $0 install|refresh|make-room|mark-good|check|status" ;;
+*) die "usage: $0 install|refresh|make-room|mark-good|check|migrate|status" ;;
 esac

@@ -187,13 +187,20 @@ label postmarketOS
 	kernel /zImage
 	fdt /$PHONE
 	initrd /initramfs.gz
-	append rootfs=UUID=r bootpart=UUID=b
+	append rootfs=UUID=r bootpart=UUID=b msm.vram=192m
 
+# The carrier board
 label lime-rig
 	kernel /zImage
 	fdt /$RIG
 	initrd /initramfs.gz
-	append rootfs=UUID=r bootpart=UUID=b
+	append rootfs=UUID=r bootpart=UUID=b cpufreq.default_governor=schedutil
+
+# A release candidate, by hand
+label lime-rig-rc
+	kernel /rc/zImage
+	fdt /rc/$RIG
+	initrd /rc/initramfs.gz
 EOF
 zimage 1.0 "$B/zImage"; dtb 1.0 "$B/$PHONE"; dtb 1.0 "$B/$RIG"; initrd 1.0 "$B/initramfs.gz"
 echo 1.0 > "$T/var/boot-kernel"; : > "$T/cmdline"
@@ -202,6 +209,122 @@ bs install 2.0 "$T/i2.gz"
 check "fdt of each label follows the set" "/2.0_1/$PHONE /2.0_1/$RIG /$RIG" \
 	"$(label_key postmarketOS fdt) $(label_key lime-rig fdt) $(label_key previous fdt)"
 check "kernel of each label follows the set" "/2.0_1/zImage /2.0_1/zImage" "$(label_kernel postmarketOS) $(label_kernel lime-rig)"
+check "boots" yes "$(boots)"
+check "unmanaged label untouched" "/rc/zImage /rc/$RIG" "$(label_kernel lime-rig-rc) $(label_key lime-rig-rc fdt)"
+
+C=$B/extlinux/extlinux.conf
+rc_block() { awk '/^# A release candidate/{p=1} p && /^$/{exit} p' "$C"; }
+cp "$C" "$T/conf.fdt"
+rc_block > "$T/rc.block"
+cp -a "$B" "$T/boot.mig"; cp -a "$T/var" "$T/var.mig"
+
+echo "migrate without citronics.carrier= on the command line"
+echo "console=ttyMSM0 citronics.bootset=2.0_1" > "$T/cmdline"
+: > "$T/mig.log"
+sh "$BS" migrate 2>"$T/mig.log"
+check "exit status" 0 "$?"
+check "extlinux.conf unchanged" "" "$(diff "$T/conf.fdt" "$C")"
+check "says so once" 1 "$(grep -c 'does not choose' "$T/mig.log")"
+check "status: layout" "label lime-rig, device tree /2.0_1/$RIG" "$(bs status | sed -n 's/^layout *//p')"
+
+echo "migrate under the U-Boot that chooses the device tree"
+echo "console=ttyMSM0 citronics.carrier=limeboard citronics.battery=0 citronics.display=0 citronics.bootset=2.0_1" > "$T/cmdline"
+check "status: migration pending" "label lime-rig, device tree /2.0_1/$RIG (citronics-bootset migrate makes U-Boot choose it)" \
+	"$(bs status | sed -n 's/^layout *//p')"
+bs migrate
+check "exit status" 0 "$?"
+check "default label" "Fairphone2" "$(awk '$1=="default"{print $2}' "$C")"
+check "one default line" 1 "$(grep -c '^default' "$C")"
+check "old labels gone" "" "$(grep -E '^label (postmarketOS|lime-rig)$' "$C")"
+check "kernel, fdtdir, initrd" "/2.0_1/zImage /2.0_1/ /2.0_1/initramfs.gz" \
+	"$(label_kernel Fairphone2) $(label_key Fairphone2 fdtdir) $(label_key Fairphone2 initrd)"
+check "no fdt line" "" "$(label_key Fairphone2 fdt)"
+check "append of postmarketOS, managed arguments kept" \
+	'append rootfs=UUID=r bootpart=UUID=b msm.vram=192m panic=10 watchdog.open_timeout=420 softdog.soft_margin=420 softdog.soft_active_on_boot=${upgrade_available} citronics.bootset=2.0_1' \
+	"$(awk '$1=="label"{c=$2} c=="Fairphone2" && $1=="append"' "$C" | tr -d '\t')"
+check "previous on the flat layout, which lacks the phone tree, kept as it was" \
+	"$(awk '/^label previous/{p=1} p' "$T/conf.fdt")" "$(awk '/^label previous/{p=1} p' "$C")"
+check "one marker" 1 "$(grep -c '^# citronics-bootset' "$C")"
+check "no double blank lines" 0 "$(awk 'prev=="" && $0=="" && NR>1{n++} {prev=$0} END{print n+0}' "$C")"
+check "previous is last" "previous" "$(awk '$1=="label"{l=$2} END{print l}' "$C")"
+check "unmanaged label and its comment untouched" "" "$(rc_block | diff "$T/rc.block" -)"
+check "comment of lime-rig dropped" 0 "$(grep -c 'carrier board' "$C")"
+check "boots" yes "$(boots)"
+check "previous files there" yes "$([ -s "$B/zImage" ] && [ -s "$B/initramfs.gz" ] && [ -s "$B/$RIG" ] && echo yes)"
+check "no temporary files" "extlinux.conf extlinux.conf.old" "$(ls "$B/extlinux" | tr '\n' ' ' | sed 's/ $//')"
+check "status: layout" "label Fairphone2, device trees in /2.0_1/, chosen by U-Boot" "$(bs status | sed -n 's/^layout *//p')"
+check "status: carrier" "limeboard (from U-Boot)" "$(bs status | sed -n 's/^carrier *//p')"
+
+echo "migrate again: nothing to do"
+cp "$C" "$T/conf.one"
+: > "$T/mig.log"
+sh "$BS" migrate 2>"$T/mig.log"
+check "exit status" 0 "$?"
+check "extlinux.conf unchanged" "" "$(diff "$T/conf.one" "$C")"
+check "silent" "" "$(cat "$T/mig.log")"
+
+echo "an update after the migration"
+kernel 3.0; initrd 3.0 "$T/i3.gz"
+bs install 3.0 "$T/i3.gz"
+check "Fairphone2 follows the set" "/3.0_2/zImage /3.0_2/" "$(label_kernel Fairphone2) $(label_key Fairphone2 fdtdir)"
+check "previous is the running set" "/2.0_1/zImage /2.0_1/" "$(prev_kernel) $(label_key previous fdtdir)"
+check "the set holds both FP2 trees" "3.0-phone 3.0-rig" "$(tail -c +5 "$B/3.0_2/$PHONE") $(tail -c +5 "$B/3.0_2/$RIG")"
+check "boots" yes "$(boots)"
+
+restore_mig() { rm -rf "$B" "$T/var"; cp -a "$T/boot.mig" "$B"; cp -a "$T/var.mig" "$T/var"; }
+
+echo "migrate with a previous boot set: previous follows the new layout"
+restore_mig
+echo "citronics.bootset=2.0_1" > "$T/cmdline"
+bs mark-good
+kernel 3.0; initrd 3.0 "$T/i3.gz"
+bs install 3.0 "$T/i3.gz"
+check "old layout: previous is 2.0_1" "/2.0_1/zImage /2.0_1/$RIG" "$(prev_kernel) $(label_key previous fdt)"
+echo "citronics.carrier=none citronics.battery=1 citronics.display=1 citronics.bootset=3.0_2" > "$T/cmdline"
+bs mark-good
+bs migrate
+check "exit status" 0 "$?"
+check "default label" "/3.0_2/zImage /3.0_2/" "$(label_kernel Fairphone2) $(label_key Fairphone2 fdtdir)"
+check "previous label" "/2.0_1/zImage /2.0_1/ /2.0_1/initramfs.gz" \
+	"$(prev_kernel) $(label_key previous fdtdir) $(label_key previous initrd)"
+check "previous: no fdt line" "" "$(label_key previous fdt)"
+check "previous: append of the default, its set's bootset" \
+	'append rootfs=UUID=r bootpart=UUID=b msm.vram=192m panic=10 watchdog.open_timeout=420 softdog.soft_margin=420 softdog.soft_active_on_boot=${upgrade_available} citronics.bootset=2.0_1' \
+	"$(awk '$1=="label"{c=$2} c=="previous" && $1=="append"' "$C" | tr -d '\t')"
+check "unmanaged label untouched" "" "$(rc_block | diff "$T/rc.block" -)"
+check "boots" yes "$(boots)"
+
+echo "migrate with a previous label that cannot boot: no fallback kept"
+restore_mig
+rm "$B/$RIG"
+echo "citronics.carrier=none citronics.bootset=2.0_1" > "$T/cmdline"
+: > "$T/mig.log"
+sh "$BS" migrate 2>"$T/mig.log"
+check "exit status" 0 "$?"
+check "default label" "/2.0_1/zImage /2.0_1/" "$(label_kernel Fairphone2) $(label_key Fairphone2 fdtdir)"
+check "no previous label" "" "$(prev_kernel)"
+check "warned" 1 "$(grep -c 'no fallback kept' "$T/mig.log")"
+
+echo "migrate when the default set lacks a tree: refused"
+restore_mig
+rm "$B/2.0_1/$PHONE"
+sh "$BS" migrate 2>>"$T/log"
+check "exit status" 1 "$?"
+check "extlinux.conf unchanged" "" "$(diff "$T/conf.fdt" "$C")"
+check "no temporary files" "$(ls "$T/boot.mig/extlinux")" "$(ls "$B/extlinux")"
+
+echo "migrate when the default label is not a Fairphone 2 one"
+restore_mig
+sed -i 's/^default lime-rig$/default lime-rig-rc/' "$C"; cp "$C" "$T/conf.rc"
+bs migrate
+check "exit status" 0 "$?"
+check "extlinux.conf unchanged" "" "$(diff "$T/conf.rc" "$C")"
+
+echo "migrate with lime-rig alone"
+restore_mig
+awk '/^label postmarketOS/{s=1} /^# The carrier board/{s=0} !s' "$T/conf.fdt" | sed 's/^default .*/default lime-rig/' > "$C"
+bs migrate
+check "append of lime-rig" "1" "$(awk '$1=="label"{c=$2} c=="Fairphone2" && /cpufreq.default_governor=schedutil/' "$C" | wc -l)"
 check "boots" yes "$(boots)"
 
 [ "$fail" = 0 ] && echo "all tests passed" || { echo "--- log"; cat "$T/log"; }
