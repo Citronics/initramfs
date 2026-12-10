@@ -28,6 +28,7 @@ export CITRONICS_NO_UBOOT_ENV=1 CITRONICS_BOOT="$T/boot" CITRONICS_CMDLINE="$T/c
 B=$T/boot
 PHONE=qcom-msm8974pro-fairphone-fp2.dtb
 RIG=qcom-msm8974pro-fairphone-fp2-rig.dtb
+OLD=qcom/msm8974-fairphone-fp2.dtb
 
 zimage() { { head -c 36 /dev/zero; printf '\030\050\157\001'; echo "$1"; } > "$2"; }
 dtb() { { printf '\320\015\376\355'; echo "$1"; } > "$2"; }
@@ -67,6 +68,7 @@ label rescue
 	initrd /initramfs-rescue.gz
 EOF
 zimage 1.0 "$B/zImage"; dtb 1.0 "$B/$PHONE"; dtb 1.0 "$B/$RIG"; initrd 1.0 "$B/initramfs.gz"
+mkdir "$B/qcom"; ln "$B/$PHONE" "$B/$OLD"
 zimage rescue "$B/zImage-rescue"; initrd rescue "$B/initramfs-rescue.gz"
 echo 1.0 > "$T/var/boot-kernel"
 : > "$T/cmdline"
@@ -80,6 +82,7 @@ check "unmanaged label" "/zImage-rescue" "$(label_kernel rescue)"
 check "previous label" "/zImage" "$(prev_kernel)"
 check "previous label's device trees, flat" "/" "$(label_key previous fdtdir)"
 check "set holds both FP2 trees" "2.0-phone 2.0-rig" "$(tail -c +5 "$B/2.0_1/$PHONE") $(tail -c +5 "$B/2.0_1/$RIG")"
+check "set holds the phone tree for the original U-Boot, linked" "$(stat -c %i "$B/2.0_1/$PHONE")" "$(stat -c %i "$B/2.0_1/$OLD" 2>&1)"
 check "bootset argument" "citronics.bootset=2.0_1" "$(grep -o 'citronics.bootset=[^ ]*' "$B/extlinux/extlinux.conf" | sort -u)"
 check "boots" yes "$(boots)"
 check "set DTB is the package's" "2.0-rig" "$(tail -c +5 "$B/2.0_1/$RIG")"
@@ -87,7 +90,7 @@ check "set DTB not linked to the package's" 1 "$(stat -c %h "$B/2.0_1/$RIG")"
 check "package vmlinuz moved into the set" no "$([ -e "$B/vmlinuz-2.0" ] && echo yes || echo no)"
 check "apt keeps both kernels" "2 2" "$(grep -c 'linux-(image|modules)-[12]\\.0\$' "$T/apt.conf") $(grep -c '"' "$T/apt.conf")"
 check "flat files of the rescue label kept" "yes" "$([ -f "$B/zImage-rescue" ] && [ -f "$B/$RIG" ] && echo yes)"
-check "flat trees of previous kept" yes "$([ -f "$B/$PHONE" ] && echo yes)"
+check "flat trees of previous kept" yes "$([ -f "$B/$PHONE" ] && [ -f "$B/$OLD" ] && echo yes)"
 
 echo "second update before any boot: the previous label keeps the flat layout"
 kernel 3.0; initrd 3.0 "$T/i3.gz"
@@ -107,6 +110,7 @@ check "previous label" "/3.0_2/zImage" "$(prev_kernel)"
 check "flat kernel removed" no "$([ -e "$B/zImage" ] && echo yes || echo no)"
 check "rescue files kept" yes "$([ -f "$B/zImage-rescue" ] && [ -f "$B/$RIG" ] && echo yes)"
 check "flat tree nothing names removed" no "$([ -e "$B/$PHONE" ] && echo yes || echo no)"
+check "flat tree for the original U-Boot removed" no "$([ -e "$B/$OLD" ] || [ -e "$B/qcom" ] && echo yes || echo no)"
 check "previous label's device trees" "/3.0_2/" "$(label_key previous fdtdir)"
 check "boot kernel recorded" 4.0 "$(cat "$T/var/boot-kernel")"
 
@@ -147,6 +151,9 @@ mv "$T/phone.dtb" "$B/4.0_4/$PHONE"; mv "$B/4.0_4/$RIG" "$T/rig.dtb"; echo junk 
 check "carrier tree invalid" no "$(boots)"
 mv -f "$T/rig.dtb" "$B/4.0_4/$RIG"
 check "both trees" yes "$(boots)"
+mv "$B/4.0_4/$OLD" "$T/old.dtb"
+check "phone tree for the original U-Boot missing" no "$(boots)"
+mv "$T/old.dtb" "$B/4.0_4/$OLD"
 
 echo "rejected updates leave /boot as it was"
 cp "$B/extlinux/extlinux.conf" "$T/conf.before"
@@ -241,6 +248,7 @@ check "old labels gone" "" "$(grep -E '^label (postmarketOS|lime-rig)$' "$C")"
 check "kernel, fdtdir, initrd" "/2.0_1/zImage /2.0_1/ /2.0_1/initramfs.gz" \
 	"$(label_kernel Fairphone2) $(label_key Fairphone2 fdtdir) $(label_key Fairphone2 initrd)"
 check "no fdt line" "" "$(label_key Fairphone2 fdt)"
+check "phone tree for the original U-Boot added to the set" "$(stat -c %i "$B/2.0_1/$PHONE")" "$(stat -c %i "$B/2.0_1/$OLD" 2>&1)"
 check "append of postmarketOS, managed arguments kept" \
 	'append rootfs=UUID=r bootpart=UUID=b msm.vram=192m panic=10 watchdog.open_timeout=420 softdog.soft_margin=420 softdog.soft_active_on_boot=${upgrade_available} citronics.bootset=2.0_1' \
 	"$(awk '$1=="label"{c=$2} c=="Fairphone2" && $1=="append"' "$C" | tr -d '\t')"
