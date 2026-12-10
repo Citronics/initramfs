@@ -22,10 +22,16 @@ esac
 
 # The Fairphone 2 names no device tree in deviceinfo: U-Boot chooses the phone
 # or the carrier board tree at every boot, so both are copied (the same rule as
-# citronics-bootset's fp2_board).
-case " $deviceinfo_dtb " in
-"  " | " auto " | *qcom-msm8974pro-fairphone-fp2*)
-    deviceinfo_dtb="qcom-msm8974pro-fairphone-fp2.dtb qcom-msm8974pro-fairphone-fp2-rig.dtb"
+# citronics-bootset's fp2_board). The Fairphone 2 is armv7; no arm64 board is
+# one.
+case "$deviceinfo_arch" in
+aarch64 | arm64) ;;
+*)
+    case " $deviceinfo_dtb " in
+    "  " | " auto " | *qcom-msm8974pro-fairphone-fp2*)
+        deviceinfo_dtb="qcom-msm8974pro-fairphone-fp2.dtb qcom-msm8974pro-fairphone-fp2-rig.dtb"
+        ;;
+    esac
     ;;
 esac
 

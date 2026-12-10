@@ -65,15 +65,23 @@ FP2_RIG_DTB=qcom-msm8974pro-fairphone-fp2-rig.dtb
 
 deviceinfo_arch=""
 deviceinfo_dtb=""
-[ -f /usr/share/deviceinfo/deviceinfo ] && . /usr/share/deviceinfo/deviceinfo
-[ -f /etc/deviceinfo ] && . /etc/deviceinfo
+if [ -n "${CITRONICS_DEVICEINFO:-}" ]; then
+	. "$CITRONICS_DEVICEINFO"
+else
+	[ -f /usr/share/deviceinfo/deviceinfo ] && . /usr/share/deviceinfo/deviceinfo
+	[ -f /etc/deviceinfo ] && . /etc/deviceinfo
+fi
 case "$deviceinfo_arch" in
 aarch64 | arm64) KIMG=Image.gz ;;
 *) KIMG=zImage ;;
 esac
 
-# A Fairphone 2 names no device tree in deviceinfo: U-Boot chooses it.
+# A Fairphone 2 names no device tree in deviceinfo: U-Boot chooses it. The
+# Fairphone 2 is armv7; no arm64 board is one.
 fp2_board() {
+	case "$deviceinfo_arch" in
+	aarch64 | arm64) return 1 ;;
+	esac
 	case " $deviceinfo_dtb " in
 	"  " | " auto " | *qcom-msm8974pro-fairphone-fp2*) return 0 ;;
 	esac
