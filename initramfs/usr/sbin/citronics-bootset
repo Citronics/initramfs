@@ -19,10 +19,12 @@
 # A label with fdtdir leaves the device tree to U-Boot, which loads
 # <fdtdir>/${fdtfile}. On the Fairphone 2 the Citronics U-Boot sets fdtfile at
 # every boot to the phone or the carrier board tree, from the hardware it
-# finds: each set holds both. That U-Boot adds citronics.carrier= to the
-# kernel command line. Booted by it, migrate replaces the two labels of the
-# older Fairphone 2 layout, postmarketOS and lime-rig, which load one fixed
-# tree each, by one label, Fairphone2, with fdtdir.
+# finds: each set holds both, and the phone tree also under the name the
+# original U-Boot of older phones loads (FP2_OLD_UBOOT_DTB). The Citronics
+# U-Boot adds citronics.carrier= to the kernel command line. Booted by it,
+# migrate replaces the two labels of the older Fairphone 2 layout,
+# postmarketOS and lime-rig, which load one fixed tree each, by one label,
+# Fairphone2, with fdtdir.
 #
 # Under the Citronics U-Boot, an update is a trial: it sets upgrade_available
 # in U-Boot's environment, U-Boot counts the boots and boots "previous" after
@@ -62,6 +64,10 @@ RUNDIR=${CITRONICS_RUNDIR:-/run/citronics-bootset}
 FLAT=@flat
 FP2_PHONE_DTB=qcom-msm8974pro-fairphone-fp2.dtb
 FP2_RIG_DTB=qcom-msm8974pro-fairphone-fp2-rig.dtb
+# The phone tree under the name the Fairphone 2's original U-Boot loads from an
+# fdtdir: it sets fdtfile from the board's compatibles ("fairphone,fp2" ...
+# "qcom,msm8974"), and boots on its own built-in tree when the file is missing.
+FP2_OLD_UBOOT_DTB=qcom/msm8974-fairphone-fp2.dtb
 
 deviceinfo_arch=""
 deviceinfo_dtb=""
@@ -196,10 +202,11 @@ valid_initramfs() {
 valid_dtb() { [ "$(od -An -tx1 -N4 "$1" 2>/dev/null | tr -d ' \n')" = d00dfeed ]; }
 
 # The directory of an fdtdir label holds every tree U-Boot may ask for: both
-# Fairphone 2 trees, elsewhere at least one.
+# Fairphone 2 trees and the phone tree under the original U-Boot's name,
+# elsewhere at least one tree.
 valid_fdtdir() {
 	if fp2_board; then
-		for _t in $FP2_PHONE_DTB $FP2_RIG_DTB; do
+		for _t in $FP2_PHONE_DTB $FP2_RIG_DTB $FP2_OLD_UBOOT_DTB; do
 			valid_dtb "$1/$_t" || return 1
 		done
 		return 0
@@ -208,6 +215,16 @@ valid_fdtdir() {
 		valid_dtb "$_t" && return 0
 	done
 	return 1
+}
+
+# fp2_old_uboot_dtb <dir>: the phone tree of <dir> also at $FP2_OLD_UBOOT_DTB,
+# a hard link, or a copy when <dir> cannot hold one.
+fp2_old_uboot_dtb() {
+	valid_dtb "$1/$FP2_OLD_UBOOT_DTB" && return 0
+	mkdir -p "$1/${FP2_OLD_UBOOT_DTB%/*}" || return 1
+	ln -f "$1/$FP2_PHONE_DTB" "$1/$FP2_OLD_UBOOT_DTB" 2>/dev/null && return 0
+	cp "$1/$FP2_PHONE_DTB" "$1/$FP2_OLD_UBOOT_DTB.tmp" &&
+		mv -f "$1/$FP2_OLD_UBOOT_DTB.tmp" "$1/$FP2_OLD_UBOOT_DTB"
 }
 
 # Makes what was written reach the disk, as U-Boot will read it. U-Boot reads
@@ -503,6 +520,12 @@ prune() {
 		say "removing ${_f##*/}"
 		rm -f "$_f"
 	done
+	if [ -f "$BOOT/$FP2_OLD_UBOOT_DTB" ] &&
+		! printf '%s\n' "$_refs" | grep -qx -e / -e "/$FP2_OLD_UBOOT_DTB"; then
+		say "removing $FP2_OLD_UBOOT_DTB"
+		rm -f "$BOOT/$FP2_OLD_UBOOT_DTB"
+		rmdir "$BOOT/${FP2_OLD_UBOOT_DTB%/*}" 2>/dev/null || true
+	fi
 	rm -f "$BOOT"/initrd.img-* "$BOOT"/System.map-* "$BOOT"/config-*
 	for _f in "$BOOT"/vmlinuz-*; do
 		[ -f "$_f" ] || continue
@@ -555,11 +578,16 @@ drop_previous() {
 	prune || true
 }
 
+# has_fdtdir <conf> <dir path>: a label of <conf> has "fdtdir <dir path>".
+has_fdtdir() {
+	label_files "$1" | awk -v d="$2" '$2 == "fdtdir" && $3 == d { f = 1 } END { exit !f }'
+}
+
 # The DTBs the managed labels of <conf> load from set <set>.
 set_dtbs() {
 	{
 		label_files "$1" | awk -v p="^/$2/" '$2 ~ /^(fdt|devicetree)$/ && $3 ~ p { n = split($3, a, "/"); print a[n] }'
-		if label_files "$1" | awk -v d="/$2/" '$2 == "fdtdir" && $3 == d { f = 1 } END { exit !f }'; then
+		if has_fdtdir "$1" "/$2/"; then
 			printf '%s\n' $(fdtdir_dtbs)
 		fi
 	} | sort -u
@@ -614,6 +642,9 @@ build_and_switch() {
 		place "$_src" "$_dir/$_b" || fail_build "$_dir" "cannot write $_b (out of space on /boot?)"
 		valid_dtb "$_dir/$_b" || fail_build "$_dir" "$_b is not a valid device tree"
 	done
+	if fp2_board && has_fdtdir "$CONF.new" "/$_name/"; then
+		fp2_old_uboot_dtb "$_dir" || fail_build "$_dir" "cannot write $FP2_OLD_UBOOT_DTB (out of space on /boot?)"
+	fi
 	rm -f "$CONF.new"
 	sync
 	fault set-complete
@@ -835,6 +866,11 @@ cmd_migrate() {
 	_prev=$(previous_set)
 	_app=$(label_args postmarketOS append)
 	[ -n "$_app" ] || _app=$(label_args "$_d" append)
+	if fp2_board; then
+		for _s in $_cur $_prev; do
+			fp2_old_uboot_dtb "$(set_dir "$_s")" 2>/dev/null || true
+		done
+	fi
 	one_label "$CONF" "$CONF.one" "$_old Fairphone2" "$_cur" "$_app" &&
 		rewrite "$CONF.one" "$CONF.new" "$_cur" "$_prev" || {
 		rm -f "$CONF.one" "$CONF.new"
