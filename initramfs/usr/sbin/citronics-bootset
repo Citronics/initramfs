@@ -10,11 +10,16 @@
 #
 # extlinux.conf keeps its labels. A label is managed when its kernel is a boot
 # set or the flat layout of images made before boot sets (/zImage,
-# /initramfs.gz, /<name>.dtb): an update points the kernel, initrd and fdt
-# lines of every managed label at the new set, and adds
+# /initramfs.gz, /<name>.dtb): an update points the kernel, initrd, fdt and
+# fdtdir lines of every managed label at the new set, and adds
 # citronics.bootset=<set> to its append line. The label "previous", a copy of
 # the default label, names the last set known to have booted; U-Boot boots it
 # when the default one fails (pxe_label_override=previous).
+#
+# A label with fdtdir leaves the device tree to U-Boot, which loads
+# <fdtdir>/${fdtfile}. On the Fairphone 2 the Citronics U-Boot sets fdtfile at
+# every boot to the phone or the carrier board tree, from the hardware it
+# finds: each set holds both.
 #
 # Under the Citronics U-Boot, an update is a trial: it sets upgrade_available
 # in U-Boot's environment, U-Boot counts the boots and boots "previous" after
@@ -51,6 +56,8 @@ MARKER="# citronics-bootset: the last boot set known to boot"
 KARGS='panic=10 watchdog.open_timeout=420 softdog.soft_margin=420 softdog.soft_active_on_boot=${upgrade_available}'
 RUNDIR=${CITRONICS_RUNDIR:-/run/citronics-bootset}
 FLAT=@flat
+FP2_PHONE_DTB=qcom-msm8974pro-fairphone-fp2.dtb
+FP2_RIG_DTB=qcom-msm8974pro-fairphone-fp2-rig.dtb
 
 deviceinfo_arch=""
 deviceinfo_dtb=""
@@ -60,6 +67,23 @@ case "$deviceinfo_arch" in
 aarch64 | arm64) KIMG=Image.gz ;;
 *) KIMG=zImage ;;
 esac
+
+# A Fairphone 2 names no device tree in deviceinfo: U-Boot chooses it.
+fp2_board() {
+	case " $deviceinfo_dtb " in
+	"  " | " auto " | *qcom-msm8974pro-fairphone-fp2*) return 0 ;;
+	esac
+	return 1
+}
+
+# The device trees a set holds for its fdtdir labels.
+fdtdir_dtbs() {
+	if fp2_board; then
+		echo "$FP2_PHONE_DTB $FP2_RIG_DTB"
+	else
+		for _t in $deviceinfo_dtb; do basename "$_t"; done
+	fi
+}
 
 say() { echo "citronics-bootset: $*" >&2; }
 die() {
@@ -156,6 +180,21 @@ valid_initramfs() {
 
 valid_dtb() { [ "$(od -An -tx1 -N4 "$1" 2>/dev/null | tr -d ' \n')" = d00dfeed ]; }
 
+# The directory of an fdtdir label holds every tree U-Boot may ask for: both
+# Fairphone 2 trees, elsewhere at least one.
+valid_fdtdir() {
+	if fp2_board; then
+		for _t in $FP2_PHONE_DTB $FP2_RIG_DTB; do
+			valid_dtb "$1/$_t" || return 1
+		done
+		return 0
+	fi
+	for _t in "$1"/*.dtb; do
+		valid_dtb "$_t" && return 0
+	done
+	return 1
+}
+
 # Makes what was written reach the disk, as U-Boot will read it. U-Boot reads
 # ext4 without replaying its journal: freezing the filesystem writes the
 # journal into the filesystem itself.
@@ -224,6 +263,8 @@ rewrite() {
 				b = swap
 			return ws f[1] " " path(set, b)
 		}
+		if (f[1] == "fdtdir")
+			return ws f[1] " " path(set, "")
 		if (f[1] == "append") {
 			args = ""
 			for (i = 2; i <= n; i++)
@@ -291,7 +332,7 @@ rewrite() {
 label_files() {
 	awk '
 		$1 == "label" { cur = $2; next }
-		cur != "" && $1 ~ /^(kernel|linux|initrd|fdt|devicetree)$/ { print cur, $1, $2 }
+		cur != "" && $1 ~ /^(kernel|linux|initrd|fdt|devicetree|fdtdir)$/ { print cur, $1, $2 }
 	' "$1"
 }
 
@@ -307,6 +348,7 @@ conf_ok() {
 		case "$_k" in
 		kernel | linux) valid_kernel "$_f" ;;
 		initrd) [ -s "$_f" ] ;;
+		fdtdir) valid_fdtdir "$_f" ;;
 		*) valid_dtb "$_f" ;;
 		esac || {
 			say "$_l: $_k $_p is missing or invalid"
@@ -428,6 +470,7 @@ prune() {
 	for _f in "$BOOT/$KIMG" "$BOOT/initramfs.gz" "$BOOT"/*.dtb; do
 		[ -f "$_f" ] || continue
 		printf '%s\n' "$_refs" | grep -qx "/${_f##*/}" && continue
+		case "$_f" in *.dtb) printf '%s\n' "$_refs" | grep -qx / && continue ;; esac
 		say "removing ${_f##*/}"
 		rm -f "$_f"
 	done
@@ -485,7 +528,12 @@ drop_previous() {
 
 # The DTBs the managed labels of <conf> load from set <set>.
 set_dtbs() {
-	label_files "$1" | awk -v p="^/$2/" '$2 ~ /^(fdt|devicetree)$/ && $3 ~ p { n = split($3, a, "/"); print a[n] }' | sort -u
+	{
+		label_files "$1" | awk -v p="^/$2/" '$2 ~ /^(fdt|devicetree)$/ && $3 ~ p { n = split($3, a, "/"); print a[n] }'
+		if label_files "$1" | awk -v d="/$2/" '$2 == "fdtdir" && $3 == d { f = 1 } END { exit !f }'; then
+			printf '%s\n' $(fdtdir_dtbs)
+		fi
+	} | sort -u
 }
 
 # The device tree board detection asks for, when no managed label has it.
@@ -679,6 +727,7 @@ cmd_check() {
 		case "$_k" in
 		kernel | linux) valid_kernel "$BOOT$_p" ;;
 		initrd) valid_initramfs "$BOOT$_p" ;;
+		fdtdir) valid_fdtdir "$BOOT$_p" ;;
 		*) valid_dtb "$BOOT$_p" ;;
 		esac || die "$_d: $_k $_p is missing or invalid"
 		echo "OK: $_d $_k $_p"
