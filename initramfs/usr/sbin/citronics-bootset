@@ -24,7 +24,8 @@
 # U-Boot adds citronics.carrier= to the kernel command line. Booted by it,
 # migrate replaces the two labels of the older Fairphone 2 layout,
 # postmarketOS and lime-rig, which load one fixed tree each, by one label,
-# Fairphone2, with fdtdir.
+# Fairphone2, with fdtdir. migrate adds to that set the Fairphone 2 trees it
+# lacks, from its kernel package; it never changes a file a set holds.
 #
 # Under the Citronics U-Boot, an update is a trial: it sets upgrade_available
 # in U-Boot's environment, U-Boot counts the boots and boots "previous" after
@@ -225,6 +226,24 @@ fp2_old_uboot_dtb() {
 	ln -f "$1/$FP2_PHONE_DTB" "$1/$FP2_OLD_UBOOT_DTB" 2>/dev/null && return 0
 	cp "$1/$FP2_PHONE_DTB" "$1/$FP2_OLD_UBOOT_DTB.tmp" &&
 		mv -f "$1/$FP2_OLD_UBOOT_DTB.tmp" "$1/$FP2_OLD_UBOOT_DTB"
+}
+
+# fp2_fill <set>: copies the Fairphone 2 trees <set> lacks from the package of
+# its kernel, when that is known and installed.
+fp2_fill() {
+	_fd=$(set_dir "$1")
+	_fk=$(set_kver "$1")
+	[ -n "$_fk" ] || return 0
+	for _ft in $FP2_PHONE_DTB $FP2_RIG_DTB; do
+		valid_dtb "$_fd/$_ft" && continue
+		for _fs in "$KLIB/linux-image-$_fk" "$KLIB/linux-image-$_fk/qcom"; do
+			[ -f "$_fs/$_ft" ] || continue
+			cp "$_fs/$_ft" "$_fd/$_ft.tmp" && mv -f "$_fd/$_ft.tmp" "$_fd/$_ft" &&
+				say "boot set $1: $_ft added from the package of kernel $_fk"
+			break
+		done
+	done
+	return 0
 }
 
 # Makes what was written reach the disk, as U-Boot will read it. U-Boot reads
@@ -867,6 +886,7 @@ cmd_migrate() {
 	_app=$(label_args postmarketOS append)
 	[ -n "$_app" ] || _app=$(label_args "$_d" append)
 	if fp2_board; then
+		fp2_fill "$_cur"
 		for _s in $_cur $_prev; do
 			fp2_old_uboot_dtb "$(set_dir "$_s")" 2>/dev/null || true
 		done
