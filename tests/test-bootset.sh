@@ -315,11 +315,13 @@ check "default label" "/2.0_1/zImage /2.0_1/" "$(label_kernel Fairphone2) $(labe
 check "no previous label" "" "$(prev_kernel)"
 check "warned" 1 "$(grep -c 'no fallback kept' "$T/mig.log")"
 
-echo "migrate when the default set lacks a tree: refused"
+echo "migrate when the default set lacks a tree that its kernel package lacks too: refused"
 restore_mig
 rm "$B/2.0_1/$PHONE"
+mv "$T/lib/linux-image-2.0/$PHONE" "$T/phone.pkg"
 sh "$BS" migrate 2>>"$T/log"
 check "exit status" 1 "$?"
+mv "$T/phone.pkg" "$T/lib/linux-image-2.0/$PHONE"
 check "extlinux.conf unchanged" "" "$(diff "$T/conf.fdt" "$C")"
 check "no temporary files" "$(ls "$T/boot.mig/extlinux")" "$(ls "$B/extlinux")"
 
@@ -336,6 +338,24 @@ awk '/^label postmarketOS/{s=1} /^# The carrier board/{s=0} !s' "$T/conf.fdt" | 
 bs migrate
 check "append of lime-rig" "1" "$(awk '$1=="label"{c=$2} c=="Fairphone2" && /cpufreq.default_governor=schedutil/' "$C" | wc -l)"
 check "boots" yes "$(boots)"
+
+echo "migrate with postmarketOS alone: the carrier tree comes from the kernel package"
+restore_mig
+awk '/^# The carrier board/{s=1} /^# A release candidate/{s=0} !s' "$T/conf.fdt" | sed 's/^default .*/default postmarketOS/' > "$C"
+rm "$B/2.0_1/$RIG"
+cp "$C" "$T/conf.pmos"
+echo "citronics.carrier=none citronics.bootset=2.0_1" > "$T/cmdline"
+mv "$T/lib/linux-image-2.0" "$T/lib.2.0"
+sh "$BS" migrate 2>>"$T/log"
+check "without the package: exit status" 1 "$?"
+check "without the package: extlinux.conf unchanged" "" "$(diff "$T/conf.pmos" "$C")"
+mkdir -p "$T/lib/linux-image-2.0/qcom"; cp "$T/lib.2.0/$RIG" "$T/lib/linux-image-2.0/qcom/"
+bs migrate
+check "exit status" 0 "$?"
+check "carrier tree from the package's qcom/" "2.0-rig" "$(tail -c +5 "$B/2.0_1/$RIG")"
+check "default label" "Fairphone2 /2.0_1/" "$(awk '$1=="default"{print $2}' "$C") $(label_key Fairphone2 fdtdir)"
+check "boots" yes "$(boots)"
+rm -rf "$T/lib/linux-image-2.0"; mv "$T/lib.2.0" "$T/lib/linux-image-2.0"
 
 echo "an arm64 board without deviceinfo_dtb is no Fairphone 2"
 export CITRONICS_DEVICEINFO="$T/deviceinfo.arm64"
