@@ -922,6 +922,11 @@ cmd_migrate() {
 		fi
 	fi
 	rm -f "$CONF.one"
+	# A default line after the labels is not replaced.
+	if [ "$(default_label "$CONF.new")" != Fairphone2 ]; then
+		rm -f "$CONF.new"
+		die "the new extlinux.conf would not boot Fairphone2: left as it is"
+	fi
 	commit "$CONF.new" || {
 		rm -f "$CONF.new"
 		die "could not replace extlinux.conf: left as it is"
