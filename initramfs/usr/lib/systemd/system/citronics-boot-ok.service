@@ -6,3 +6,5 @@ ConditionPathExists=/boot/extlinux/extlinux.conf
 [Service]
 Type=oneshot
 ExecStart=/usr/sbin/citronics-bootset mark-good
+# Once the set is marked, and its failure is only logged.
+ExecStart=-/usr/sbin/citronics-bootset migrate

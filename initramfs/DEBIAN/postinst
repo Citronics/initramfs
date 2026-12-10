@@ -48,6 +48,15 @@ if [ "$1" = configure ] && [ -f "$CONF" ] &&
 	sed -i -E '/^(timeout 1|menu title boot prev kernel)$/d' "$CONF"
 fi
 
+# Booted by the Citronics U-Boot that chooses the Fairphone 2 device tree,
+# one label replaces the postmarketOS and lime-rig labels of older images;
+# under another bootloader, nothing changes (also done at boot, by
+# citronics-boot-ok.service).
+if [ "$1" = configure ] && [ -f "$CONF" ]; then
+	citronics-bootset migrate ||
+		echo "citronics-initramfs: could not convert extlinux.conf to one Fairphone 2 label" >&2
+fi
+
 # Marks the running boot set good once the system is up, which keeps it as
 # the fallback of the next update.
 if [ "$1" = configure ] && command -v systemctl >/dev/null; then
