@@ -41,25 +41,21 @@ kernel() {
 	dtb "$1-rig" "$T/lib/linux-image-$1/$RIG"
 }
 bs() { sh "$BS" "$@" 2>>"$T/log"; }
-default_kernel() { awk '$1=="label"{c=$2} c=="lime-rig" && $1=="kernel"{print $2}' "$B/extlinux/extlinux.conf"; }
-prev_kernel() { awk '$1=="label"{c=$2} c=="previous" && $1=="kernel"{print $2}' "$B/extlinux/extlinux.conf"; }
-label_kernel() { awk -v l="$1" '$1=="label"{c=$2} c==l && $1=="kernel"{print $2}' "$B/extlinux/extlinux.conf"; }
+# label_key <label> <key>
+label_key() { awk -v l="$1" -v k="$2" '$1=="label"{c=$2} c==l && $1==k{print $2}' "$B/extlinux/extlinux.conf"; }
+default_kernel() { label_key Fairphone2 kernel; }
+prev_kernel() { label_key previous kernel; }
+label_kernel() { label_key "$1" kernel; }
 boots() { bs check >/dev/null && echo yes || echo no; }
 
 # An image made before boot sets: flat files, kernel 1.0
 mkdir -p "$B/extlinux" "$T/var"
 cat > "$B/extlinux/extlinux.conf" <<EOF
-default lime-rig
+default Fairphone2
 
-label postmarketOS
+label Fairphone2
 	kernel /zImage
-	fdt /$PHONE
-	initrd /initramfs.gz
-	append rootfs=UUID=r bootpart=UUID=b
-
-label lime-rig
-	kernel /zImage
-	fdt /$RIG
+	fdtdir /
 	initrd /initramfs.gz
 	append rootfs=UUID=r bootpart=UUID=b
 
@@ -77,9 +73,11 @@ echo "first update, from the flat layout"
 kernel 2.0; initrd 2.0 "$T/i2.gz"
 bs install 2.0 "$T/i2.gz"
 check "default label" "/2.0_1/zImage" "$(default_kernel)"
-check "other managed label" "/2.0_1/zImage" "$(label_kernel postmarketOS)"
+check "default label's device trees" "/2.0_1/" "$(label_key Fairphone2 fdtdir)"
 check "unmanaged label" "/zImage-rescue" "$(label_kernel rescue)"
 check "previous label" "/zImage" "$(prev_kernel)"
+check "previous label's device trees, flat" "/" "$(label_key previous fdtdir)"
+check "set holds both FP2 trees" "2.0-phone 2.0-rig" "$(tail -c +5 "$B/2.0_1/$PHONE") $(tail -c +5 "$B/2.0_1/$RIG")"
 check "bootset argument" "citronics.bootset=2.0_1" "$(grep -o 'citronics.bootset=[^ ]*' "$B/extlinux/extlinux.conf" | sort -u)"
 check "boots" yes "$(boots)"
 check "set DTB is the package's" "2.0-rig" "$(tail -c +5 "$B/2.0_1/$RIG")"
@@ -87,6 +85,7 @@ check "set DTB not linked to the package's" 1 "$(stat -c %h "$B/2.0_1/$RIG")"
 check "package vmlinuz moved into the set" no "$([ -e "$B/vmlinuz-2.0" ] && echo yes || echo no)"
 check "apt keeps both kernels" "2 2" "$(grep -c 'linux-(image|modules)-[12]\\.0\$' "$T/apt.conf") $(grep -c '"' "$T/apt.conf")"
 check "flat files of the rescue label kept" "yes" "$([ -f "$B/zImage-rescue" ] && [ -f "$B/$RIG" ] && echo yes)"
+check "flat trees of previous kept" yes "$([ -f "$B/$PHONE" ] && echo yes)"
 
 echo "second update before any boot: the previous label keeps the flat layout"
 kernel 3.0; initrd 3.0 "$T/i3.gz"
@@ -105,6 +104,8 @@ check "default label" "/4.0_3/zImage" "$(default_kernel)"
 check "previous label" "/3.0_2/zImage" "$(prev_kernel)"
 check "flat kernel removed" no "$([ -e "$B/zImage" ] && echo yes || echo no)"
 check "rescue files kept" yes "$([ -f "$B/zImage-rescue" ] && [ -f "$B/$RIG" ] && echo yes)"
+check "flat tree nothing names removed" no "$([ -e "$B/$PHONE" ] && echo yes || echo no)"
+check "previous label's device trees" "/3.0_2/" "$(label_key previous fdtdir)"
 check "boot kernel recorded" 4.0 "$(cat "$T/var/boot-kernel")"
 
 echo "a new initramfs for the boot kernel"
@@ -116,8 +117,8 @@ check "kernel shared with the set it replaces" "4.0" "$(tail -c +41 "$B/4.0_4/zI
 check "boots" yes "$(boots)"
 
 echo "kernel arguments of managed labels"
-check "panic and watchdog deadline (default, other, previous)" "3 3" "$(grep -c ' panic=10 ' "$B/extlinux/extlinux.conf") $(grep -c 'watchdog.open_timeout=420 ' "$B/extlinux/extlinux.conf")"
-check "softdog armed by U-Boot on trial boots" 3 "$(grep -c ' softdog.soft_margin=420 softdog.soft_active_on_boot=${upgrade_available} ' "$B/extlinux/extlinux.conf")"
+check "panic and watchdog deadline (default, previous)" "2 2" "$(grep -c ' panic=10 ' "$B/extlinux/extlinux.conf") $(grep -c 'watchdog.open_timeout=420 ' "$B/extlinux/extlinux.conf")"
+check "softdog armed by U-Boot on trial boots" 2 "$(grep -c ' softdog.soft_margin=420 softdog.soft_active_on_boot=${upgrade_available} ' "$B/extlinux/extlinux.conf")"
 check "only once" 0 "$(grep -c 'panic=10.*panic=10' "$B/extlinux/extlinux.conf")"
 
 echo "booted on the previous set, the default one never booted: back to the previous set"
@@ -136,6 +137,14 @@ echo "citronics.bootset=3.0_2" > "$T/cmdline"
 bs mark-good
 check "previous chosen by hand, the default has booted: stays" "/4.0_4/zImage" "$(default_kernel)"
 echo "citronics.bootset=4.0_4" > "$T/cmdline"
+
+echo "check rejects an fdtdir set without one of the FP2 trees"
+mv "$B/4.0_4/$PHONE" "$T/phone.dtb"
+check "phone tree missing" no "$(boots)"
+mv "$T/phone.dtb" "$B/4.0_4/$PHONE"; mv "$B/4.0_4/$RIG" "$T/rig.dtb"; echo junk > "$B/4.0_4/$RIG"
+check "carrier tree invalid" no "$(boots)"
+mv -f "$T/rig.dtb" "$B/4.0_4/$RIG"
+check "both trees" yes "$(boots)"
 
 echo "rejected updates leave /boot as it was"
 cp "$B/extlinux/extlinux.conf" "$T/conf.before"
@@ -168,6 +177,32 @@ for point in set-kernel-initramfs set-complete before-rename after-rename; do
 	check "killed at $point: the retry installs 5.0" ok "$r"
 	check "killed at $point: one set per label" 2 "$(ls -d "$B"/*_* | wc -l)"
 done
+
+echo "labels with fdt lines"
+rm -rf "$B" "$T/var" "$T/lib"; mkdir -p "$B/extlinux" "$T/var"
+cat > "$B/extlinux/extlinux.conf" <<EOF
+default lime-rig
+
+label postmarketOS
+	kernel /zImage
+	fdt /$PHONE
+	initrd /initramfs.gz
+	append rootfs=UUID=r bootpart=UUID=b
+
+label lime-rig
+	kernel /zImage
+	fdt /$RIG
+	initrd /initramfs.gz
+	append rootfs=UUID=r bootpart=UUID=b
+EOF
+zimage 1.0 "$B/zImage"; dtb 1.0 "$B/$PHONE"; dtb 1.0 "$B/$RIG"; initrd 1.0 "$B/initramfs.gz"
+echo 1.0 > "$T/var/boot-kernel"; : > "$T/cmdline"
+kernel 2.0; initrd 2.0 "$T/i2.gz"
+bs install 2.0 "$T/i2.gz"
+check "fdt of each label follows the set" "/2.0_1/$PHONE /2.0_1/$RIG /$RIG" \
+	"$(label_key postmarketOS fdt) $(label_key lime-rig fdt) $(label_key previous fdt)"
+check "kernel of each label follows the set" "/2.0_1/zImage /2.0_1/zImage" "$(label_kernel postmarketOS) $(label_kernel lime-rig)"
+check "boots" yes "$(boots)"
 
 [ "$fail" = 0 ] && echo "all tests passed" || { echo "--- log"; cat "$T/log"; }
 exit "$fail"
